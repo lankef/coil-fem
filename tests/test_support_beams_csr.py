@@ -442,7 +442,7 @@ def test_w_sym_and_flip_image_specs():
     curves0, _, _, _, _, _ = _bind_one_coil(sb0)
     sd0 = _support_dofs_cr(sb0)
     geom0 = sb0.beam_geometry(curves0, sd0)
-    specs0 = sb0._csr_endpoint_specs(geom0)
+    specs0 = sb0._csr_endpoint_specs()
     assert len(specs0) == 1 and specs0[0].tfm == 'none'
 
     # stellsym wrap group needs empty CC slots in support_dofs for geometry.
@@ -456,7 +456,7 @@ def test_w_sym_and_flip_image_specs():
     sd1['phis_end_cc'] = [jnp.zeros(0), jnp.zeros(n_wrap)]
     sd1['thetas_orientation_cc'] = [jnp.zeros(0), jnp.zeros(n_wrap)]
     geom1 = sb1.beam_geometry(curves1, sd1)
-    specs1 = sb1._csr_endpoint_specs(geom1)
+    specs1 = sb1._csr_endpoint_specs()
     assert len(specs1) == 2
     assert {s.tfm for s in specs1} == {'none', 'flip_half'}
 

@@ -67,7 +67,7 @@ monolithic `custom_vjp` backward (`coupling/drivers.py:504-595`).
 | `all_gammas`, `all_gammadashs` | `(n_total, n_quad, 3)` | `coil_fem.py:_expand_geometry` (453) | T | per-iter | no | array | Symmetry-expanded filaments for Biot-Savart. |
 | `all_currents` | `(n_total,)` | same | T | per-iter | no | array | |
 | `curves_jax_list` | list of `CurveXYZFourierJAX` | `curves_from_dofs` (593), called at 660 | T leaves / S aux | per-iter | **yes** (`_make_curves`) | **[B]** pytree | quadpoints and order are static aux. |
-| `support_geom` | dict | `support.beam_geometry` (668) | T | per-iter, **forward-only cache** | **yes, must** | **[B]** dict | Shared by weights + forward assemble. Never reused in `_bwd` (section 9). |
+| `support_geom` | dict | `support.beam_geometry` (668) | T | per-iter, shared within one trace (see 1c) | **yes, must** | **[B]** dict | Shared by weights + forward assemble. Never reused in `_bwd` (section 9). |
 | `pts_i` | `(n_nodes_i, 3)` | `mesh.mesh_points_from_dofs` (682) | T | per-iter | no (residual) | array | Mesh sweep incl. RMF `lax.scan`. |
 | `fe_geom_i` = `(sg, jxw, vgj, pqp)` | `sg (n_cells, n_quads, n_npc, 3)`, `jxw (n_cells, n_quads)`, `pqp (n_cells, n_quads, 3)` | `_jit_fe_geom_fns[i]` (685) | T | per-iter, computed once and threaded to body force, `set_params`, metrics | no (passed in) | **[B]** tuple | Dominant dense FEM tensor (TET10 >> TET4). |
 | `bf_i`, `B_self_i`, `B_ext_i` | `(n_cells, n_quads, 3)` | `_jit_body_force_fns[i]` (686) | T | per-iter | no | array | Biot-Savart is checkpointed (section 8). |
@@ -93,6 +93,19 @@ monolithic `custom_vjp` backward (`coupling/drivers.py:504-595`).
 
 ### 1b. Static, built once
 
+Statics depend only on constructor inputs (mesh topology, materials, beam
+connectivity, solver choice), never on the DOFs. They are built eagerly in
+`__init__`, have no key, are never invalidated, and enter the trace as closure
+constants or static jit arguments. Dropping one breaks correctness: it is part
+of the problem definition. Dropping a cache (1c) only costs time.
+
+- **Jit capture caveat.** A jit copies in the static values it saw at its
+  first trace. Changing a static afterwards is silently ignored by the
+  compiled program. This is why `bind_coil_meshes` re-jits `beam_geometry`
+  after storing the section metadata (`beam_network.py:705`). Rule: never
+  change a static after the first trace without rebuilding the jits that
+  close over it.
+
 | Quantity | Built in | Kind | Notes |
 |---|---|---|---|
 | `MonolithicStatic` | `drivers.py:build_monolithic_static` (209), called from `coil_fem.py:389` | **[B]** frozen dataclass | Offsets, COO patterns, CSR maps, solver handle, `merged_solve`. |
@@ -110,6 +123,27 @@ monolithic `custom_vjp` backward (`coupling/drivers.py:504-595`).
 
 ### 1c. Caches
 
+A cache is a stored result of a computation that could be redone. It has a
+key and something that invalidates it. Dropping it changes speed, not results.
+Two kinds:
+
+- **DOF-dependent value caches:** `_J_cache`, `_grad_*`. Keyed by
+  `_needs_update`, cleared by `recompute_bell` whenever any DOF changes.
+- **Compilation caches:** `_jit_vg`, the per-coil jits, the jitted
+  `beam_geometry` / `compute_weights`, `assemble_csr_values`, `_twist_jitted`.
+  Keyed by pytree structure, shapes and dtypes; effectively never invalidated
+  on this path, because the topology fixes all shapes.
+
+Grey area: `fwd_pred` and `meshes` are `cached_property` caches mechanically
+but lazy statics semantically. They do not depend on the DOFs and are never
+invalidated. Their laziness matters only because the monolithic path never
+touches `fwd_pred`.
+
+Neither static nor cached: `support_geom` and `fe_geom` are per-iteration
+work, computed once per trace and shared within that trace only. That is all
+"forward-only cache" means in this document. `support_geom` in particular must
+not be reused across the `custom_vjp` backward pass (section 9, item 1).
+
 | Cache | Where | Keyed on | Invalidated by |
 |---|---|---|---|
 | `_jit_vg` compiled program | `objectives.py:205-209` | pytree structure / shapes / dtypes of `(cdofs, idofs, sdofs)` | never (shapes fixed by topology) |
@@ -119,8 +153,8 @@ monolithic `custom_vjp` backward (`coupling/drivers.py:504-595`).
 | `assemble_csr_values` | `solvers/cudss.py:254` | `nnz_csr` static | never |
 | `_twist_jitted` (RMF scan) | `geo/framed_curve_jax.py:239` | shapes | never |
 | `_rect_sweep_points` | `meshing.py:374` | static mesh args | never |
-| `fwd_pred` (`cached_property`) | `pipelines.py:67` | first access | never; never accessed on the monolithic path |
-| `meshes` (`cached_property`) | `coil_fem.py:1124` | first access | never |
+| `fwd_pred` (`cached_property`; lazy static, see above) | `pipelines.py:67` | first access | never; never accessed on the monolithic path |
+| `meshes` (`cached_property`; lazy static, see above) | `coil_fem.py:1124` | first access | never |
 
 ---
 
@@ -135,7 +169,8 @@ monolithic `custom_vjp` backward (`coupling/drivers.py:504-595`).
 | `support_geom` | `dict` | key set | endpoints, tangents, chord `L`, `gamma3` DCMs, `xi_start`, `xi_end`, `L_eff`; CSR adds `csr_points` | Forward-only cache. Zero cotangent. |
 | `driver_params` | `dict` | key set | `mesh_points_by_coil`, `body_force_by_coil`, `stiffness_by_coil`, `curves_by_coil`, `support_dofs`, `fe_geom_by_coil`, `support_geom` | Driver input contract. |
 | per-coil `params` | `dict` | key set | `points`, `body_force`, `support_k`, optional `_fe_geom`, optional `lam_q`/`mu_q`/`eps_th_q` overrides | Consumed by `set_params`. |
-| `EndpointSpec` list | ragged Python list | coil index, transform, sign, endpoint kind | positions, frames | Ragged: the reason `support_values` / `coupling_values` are not jitted on their own. |
+| `EndpointSpec` list | ragged Python list of `NamedTuple` | every coil-touching endpoint (`_endpoint_specs`) and CSR ring ends (`coil=-2`, `_csr_endpoint_specs`; with stellsym a second `tfm='flip_half'` spec per ring end): beam `b`, `coil_origin`, `j_local`, `node_side`, `coil`, `sign_x`, `tfm` | none | Topology-only; rebuilt per call, not cached. Endpoint position and `gamma3` are sliced from `geom` at use in `_clamp_weights_for_spec` by `(node_side, b)`, never by `tfm`. Never dedupe specs (the flip_half duplicate is a real spring). Ragged: the reason `support_values` / `coupling_values` are not jitted on their own. |
+| `beam_endpoints` | `list[list[EndpointResult]]` per beam | `node_side`, `coil`, `tfm`, `is_foundation` (aux) | `w`, `r`, `jxw` | Output of `_endpoint_weights_and_r`; consumed by `_spring_stiffness_contributions` and `_assemble_rhs`. CF foundation ends are `EndpointResult`s with `coil=-1`, `is_foundation=True` (no `EndpointSpec`); loops indexing per-coil arrays by `coil` must skip them (a `-1` index would silently pick the last coil). |
 | `_fwd` residuals | tuple | - | `bcd, sdofs, pts, bf, k, fe_geom, sol_flat, geom, V_merged` | Lives from forward until `_bwd` finishes. |
 | `MonolithicStatic` | `@dataclass(frozen=True, eq=False)` | offsets, `n_*`, `has_cs/has_sc`, numpy `I/J` patterns, `nnz_csr`, `adjoint_reuses_K`, curve qps/orders | none | Mixed: `indptr`, `indices`, `coo_to_csr` are device arrays but constant; `solver_K` and `merged_solve` are callables. |
 | `CuDSSSolver` | `eqx.Module` | `indptr`, `indices` (`static=True`), device id, `mtype_id`, `mview_id` | none | Holds native cuDSS state behind an immutable-looking handle (section 3). |
@@ -333,6 +368,7 @@ flowchart TD
                 A1("surface quad pts + surface JxW per coil")
                 A2("per coil: pipeline.assemble_coo(params)")
                 A3("set_params + compute_newton_vars -> V_jax, load")
+                A4a{{"beam_endpoints: per beam list of (EndpointSpec, dict w r jxw); CF foundation specs included"}}
                 A4("support_values -> V_ss (NOT separately jitted)")
                 A5("coupling_values -> V_cs, V_sc (NOT separately jitted)")
                 A6("V_merged = concat; f_merged = concat(f_c, zeros(n_s))")
@@ -369,7 +405,7 @@ flowchart TD
     E0 --> E1 --> E2 --> L1 --> L2 --> L3 --> L4 --> L5 --> L6 --> L7
     L7 --> E3 --> E4
     E4 -->|"coupled + monolithic"| A1
-    A1 --> A2 --> A3 --> A4 --> A5 --> A6 --> A7 --> S1 --> A8 --> U1 --> MT --> JJ
+    A1 --> A2 --> A3 --> A4a --> A4 --> A5 --> A6 --> A7 --> S1 --> A8 --> U1 --> MT --> JJ
     A3 -.->|writes| M1
     A3 -.->|writes| M2
     JJ --> R0 --> R1 --> S2 --> R2 --> R3 --> R4 --> R5
@@ -603,7 +639,8 @@ Each item: the rule, why, and where it was decided.
     `solvers/__init__.py:80-86`). A non-linear problem on this path would be
     silently wrong, hence the hard check.
 15. **No Dirichlet elimination on the monolithic path.** Only Winkler springs
-    (and the CF foundation handling in the support) anchor the system. A
+    (and the CF foundation `EndpointSpec`s, hard-clamped 6-DOF in
+    `_spring_stiffness_contributions`) anchor the system. A
     support with too little grounding gives a singular `K` with no residual
     check; inertia is currently discarded (`drivers.py:483-486`).
 16. **`clear_simsopt_cpu_pin()` stays the last line of `coil_fem/__init__.py`.**
@@ -613,6 +650,16 @@ Each item: the rule, why, and where it was decided.
     (fb1ca8a), found non-convergent and not differentiable under `jax.grad`
     (e7871ea, e282445), and retired (c35103e, d73b4c6). The cost: one factor
     over all coils (no per-coil parallelism, no multi-GPU in spineax).
+18. **Never change a static after the first trace without re-jitting its
+    consumers.** Compiled programs keep the values they captured (see 1b).
+19. **`EndpointSpec` is the only source of endpoint static data.** Every
+    endpoint, including CF foundations (`coil=-1`) and CSR ring ends
+    (`coil=-2`), comes from `_endpoint_specs` / `_csr_endpoint_specs`. The
+    traced side is a plain dict `{'w','r','jxw'}` paired with its spec, so
+    no bundle mixes static and traced fields. Negative `coil` sentinels are
+    valid Python list indices: any loop that indexes per-coil arrays by
+    `spec.coil` must skip `spec.is_foundation` (`coupling_values` does;
+    `_clamp_weights_for_spec` raises).
 
 Known duplicate work (kept or open, not bugs):
 
@@ -645,6 +692,7 @@ read the commit that reversed it.
 | RMF frame | C0 interpolation, eager scan | Taylor bias, executable leak | trig interpolation, `_twist_jitted` (8208bea) |
 | Newton loop on cuDSS | iterative with `float()` syncs | double assembly for a linear problem | `is_linear` single solve (1f24e56 plan) |
 | `Support.coo` | one method returning I, J, V | indices traced, host round-trips | `support_pattern` + `support_values` (e17ec8f) |
+| Endpoint bundles | `EndpointSpec` (static) plus `EndpointResult` (traced arrays plus duplicated static fields, custom pytree); foundations built in a separate loop | static fields duplicated across two classes | `EndpointSpec` frozen dataclass covers foundations; traced data is `(spec, dict)` (section 9 item 19) |
 
 ---
 

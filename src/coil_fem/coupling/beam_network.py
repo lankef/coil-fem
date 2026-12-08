@@ -10,8 +10,9 @@ to the coil surface through springs weighted by a user-supplied
 
 from __future__ import annotations
 
+import dataclasses
 import math
-from typing import Callable, NamedTuple
+from typing import Callable
 
 import jax
 import jax.numpy as jnp
@@ -91,35 +92,24 @@ def _gamma_12(gamma_3: jax.Array) -> jax.Array:
     return jnp.concatenate([row0, row1, row2, row3], axis=0)
 
 
-class EndpointSpec(NamedTuple):
-    """Static description of one beam endpoint (coil-coupled side)."""
+@dataclasses.dataclass(frozen=True)
+class EndpointSpec:
+    """Static description of one beam endpoint.
+
+    Covers every endpoint that carries a spring: coil-coupled ends
+    (``coil >= 0``), CF foundation anchors (``coil=-1``,
+    ``is_foundation=True``) and CSR ring ends (``coil=-2``).  The traced
+    per-endpoint spring data (``w``, ``r``, ``jxw``) is a plain dict paired
+    with its spec; see :meth:`SupportBeams._endpoint_weights_and_r`.
+    """
     b: int
     coil_origin: int
     j_local: int
     node_side: int
     coil: int
-    x_ep: jax.Array
-    gamma3: jax.Array
     sign_x: bool
     tfm: str
-
-
-class EndpointResult(NamedTuple):
-    """Traced spring weights and moment arms for one beam endpoint."""
-    w: jax.Array               # (n_surf,)
-    r: jax.Array               # (n_surf, 3)
-    jxw: jax.Array             # (n_surf,) -- area measure (flat)
-    node_side: int
-    coil: int
-    tfm: str
     is_foundation: bool = False
-
-
-jax.tree_util.register_pytree_node(
-    EndpointResult,
-    lambda er: ((er.w, er.r, er.jxw), (er.node_side, er.coil, er.tfm, er.is_foundation)),
-    lambda aux, children: EndpointResult(*children, *aux),
-)
 
 
 # ============================================================================
@@ -839,29 +829,23 @@ class SupportBeams(Support):
 
     def _endpoint_specs(
         self,
-        geom: dict,
-        gamma3: jax.Array,
     ) -> tuple[list[EndpointSpec], dict[int, list[EndpointSpec]]]:
-        """Enumerate every coil-coupled beam endpoint.
+        """Enumerate every spring-carrying beam endpoint.
 
-        Returns one :class:`EndpointSpec` per coil-touching beam endpoint (CC
-        beams yield two specs; CF beams yield one — the foundation side is
-        handled separately in the spring assembly helpers), plus the same
-        specs grouped by coupled coil index for O(1) per-coil lookup.
-
-        Parameters
-        ----------
-        geom : dict
-            Output of :meth:`beam_geometry`.
-        gamma3 : jax.Array, shape ``(N_beams, 3, 3)``
-            ``geom['gamma3']``.
+        Returns one :class:`EndpointSpec` per endpoint (CC and CS beams yield
+        two coil-side specs; CF beams yield a coil-side spec plus a
+        foundation spec with ``coil=-1`` and ``is_foundation=True``), plus the
+        same specs grouped by coupled coil index for O(1) per-coil lookup.
+        Loops that index per-coil arrays by ``spec.coil`` must skip
+        foundation specs.
 
         Returns
         -------
         specs : list[EndpointSpec]
-            One per coil-touching endpoint.
+            One per endpoint.
         specs_by_coil : dict[int, list[EndpointSpec]]
-            ``specs`` grouped by :attr:`EndpointSpec.coil`.
+            ``specs`` grouped by :attr:`EndpointSpec.coil` (foundations
+            under ``-1``).
         """
         specs: list[EndpointSpec] = []
 
@@ -869,17 +853,14 @@ class SupportBeams(Support):
             """Append both endpoint specs of every CC beam in group ``g``."""
             start_idx, end_idx, end_tfm = self._cc_groups[g]
             for j in range(self.n_beam_cc[g]):
-                g3 = gamma3[b]
                 specs.append(EndpointSpec(
                     b=b, coil_origin=g, j_local=j,
                     node_side=0, coil=start_idx,
-                    x_ep=geom['x_start'][b], gamma3=g3,
                     sign_x=True, tfm='none',
                 ))
                 specs.append(EndpointSpec(
                     b=b, coil_origin=g, j_local=j,
                     node_side=1, coil=end_idx,
-                    x_ep=geom['x_end'][b], gamma3=g3,
                     sign_x=False, tfm=end_tfm,
                 ))
                 b += 1
@@ -894,8 +875,12 @@ class SupportBeams(Support):
                 specs.append(EndpointSpec(
                     b=b, coil_origin=i, j_local=j_local,
                     node_side=0, coil=i,
-                    x_ep=geom['x_start'][b], gamma3=gamma3[b],
                     sign_x=True, tfm='none',
+                ))
+                specs.append(EndpointSpec(
+                    b=b, coil_origin=i, j_local=j_local,
+                    node_side=1, coil=-1,
+                    sign_x=False, tfm='none', is_foundation=True,
                 ))
                 b += 1
 
@@ -909,17 +894,14 @@ class SupportBeams(Support):
                 zip(self.i_beam_cs, self.s_beam_cs)
             ):
                 end_tfm = 'flip' if side else 'flip_half'
-                g3 = gamma3[b]
                 specs.append(EndpointSpec(
                     b=b, coil_origin=cs_group, j_local=j,
                     node_side=0, coil=i0,
-                    x_ep=geom['x_start'][b], gamma3=g3,
                     sign_x=True, tfm='none',
                 ))
                 specs.append(EndpointSpec(
                     b=b, coil_origin=cs_group, j_local=j,
                     node_side=1, coil=i1,
-                    x_ep=geom['x_end'][b], gamma3=g3,
                     sign_x=False, tfm=end_tfm,
                 ))
                 b += 1
@@ -933,6 +915,7 @@ class SupportBeams(Support):
     def _clamp_weights_for_spec(
         self,
         spec: EndpointSpec,
+        geom: dict,
         surf_pts: jax.Array,
         support_dofs,
     ):
@@ -946,6 +929,9 @@ class SupportBeams(Support):
         ----------
         spec : EndpointSpec
             One element from :meth:`_endpoint_specs`.
+        geom : dict
+            Output of :meth:`beam_geometry`; supplies the endpoint position
+            (``x_start`` / ``x_end`` by ``spec.node_side``) and ``gamma3``.
         surf_pts : jax.Array, shape ``(n_surf, 3)``
             Surface points of the *coupled* coil (``surface_pts_by_coil[spec.coil]``).
         support_dofs : dict
@@ -956,9 +942,12 @@ class SupportBeams(Support):
         r_k : jax.Array, shape ``(n_surf, 3)``
             Moment arms in the endpoint's local frame.
         """
+        if spec.is_foundation:
+            raise ValueError("foundation EndpointSpec has no attachment surface")
         surf_tfm = self._apply_end_transform(surf_pts, spec.tfm)
-        r_k      = surf_tfm - spec.x_ep[None, :]
-        pts_beam = r_k @ spec.gamma3
+        x_ep     = geom[('x_start', 'x_end')[spec.node_side]][spec.b]
+        r_k      = surf_tfm - x_ep[None, :]
+        pts_beam = r_k @ geom['gamma3'][spec.b]
         # Slice this beam's cross-section scalar out of the ragged per-group
         # lists so attachment_fn receives the scalar for this specific beam.
         # The cross-section is indexed by the beam's originating *group*
@@ -1359,11 +1348,11 @@ class SupportBeams(Support):
 
         if geom is None:
             geom = self.beam_geometry(curves_jax, dofs)
-        _, specs_by_coil = self._endpoint_specs(geom, geom['gamma3'])
+        _, specs_by_coil = self._endpoint_specs()
 
         w_a = jnp.zeros(surface_pts.shape[0])
         for spec in specs_by_coil.get(coil_idx, []):
-            w_k, _ = self._clamp_weights_for_spec(spec, surface_pts, dofs)
+            w_k, _ = self._clamp_weights_for_spec(spec, geom, surface_pts, dofs)
             w_a = w_a + w_k
 
         if self._fixed_clamp_fns is not None:
@@ -1485,7 +1474,7 @@ class SupportBeams(Support):
 
         u_global = u_s.reshape(N, 4, 3)                           # (N,4,3): [t1,r1,t2,r2]
         # Global -> local (row-vector convention used throughout this file,
-        # e.g. `pts_beam = r_k @ spec.gamma3`).
+        # e.g. `pts_beam = r_k @ geom['gamma3'][b]`).
         u_local = jnp.einsum('nkj,nji->nki', u_global, gamma3)    # (N,4,3)
         t1, r1, t2, r2 = (u_local[:, k, :] for k in range(4))     # each (N,3)
 
@@ -1661,17 +1650,18 @@ class SupportBeams(Support):
         """
         if geom is None:
             geom = self.beam_geometry(curves_jax, support_dofs)
-        gamma3 = geom['gamma3']
-        specs, _ = self._endpoint_specs(geom, gamma3)
+        specs, _ = self._endpoint_specs()
 
         V_cs_parts: list = []
         V_sc_parts: list = []
 
         for spec in specs:
+            if spec.is_foundation:
+                continue
             coil_i   = spec.coil
             surf_pts = surface_pts_by_coil[coil_i]
             w_k, r_k = self._clamp_weights_for_spec(
-                spec, surf_pts, support_dofs,
+                spec, geom, surf_pts, support_dofs,
             )
 
             Q    = self._tfm_Q[spec.tfm]
@@ -1724,11 +1714,13 @@ class SupportBeams(Support):
         support_dofs: dict,
         surface_pts_by_coil: list[jax.Array],
         jxw_by_coil: list | None = None,
-    ) -> list[list[EndpointResult]]:
+    ) -> list[list[tuple[EndpointSpec, dict]]]:
         """Per-beam endpoint spring weights, moment arms, and area measure.
 
         Returns a list of length ``N_beams``.  Each element is a list of
-        :class:`EndpointResult` (two per CC beam, two per CF beam).
+        ``(spec, ep)`` pairs (two per CC beam, two per CF beam): ``spec`` is
+        the static :class:`EndpointSpec`, ``ep`` a dict of traced arrays
+        ``{'w': (n,), 'r': (n, 3), 'jxw': (n,)}``.
 
         Parameters
         ----------
@@ -1750,48 +1742,45 @@ class SupportBeams(Support):
 
         Returns
         -------
-        list of length ``N_beams``, each element a list of ``EndpointResult``.
-            CF beams always carry a node-2 ``is_foundation=True`` entry
+        list of length ``N_beams``, each element a list of ``(spec, ep)``.
+            CF beams always carry a node-2 ``spec.is_foundation`` entry
             (hard-clamped in :meth:`_spring_stiffness_contributions`
             independent of the coil-side weights), so a CF beam's block is
             never rank-deficient even when ``surface_pts_by_coil is None``.
         """
         x_foundation  = support_dofs['x_foundation']
-        specs, _      = self._endpoint_specs(geom, gamma3)
+        specs, _      = self._endpoint_specs()
 
-        beam_eps: list[list[EndpointResult]] = [[] for _ in range(self.n_beams_total)]
-        if surface_pts_by_coil is not None:
-            for spec in specs:
+        beam_eps: list[list[tuple[EndpointSpec, dict]]] = [
+            [] for _ in range(self.n_beams_total)
+        ]
+        for spec in specs:
+            if spec.is_foundation:
+                # x_foundation[i] is indexed by CF position, j_local by
+                # position within the coil's CC + CF beams.
+                i     = spec.coil_origin
+                x_fnd = x_foundation[i][spec.j_local - self.n_beam_cc[i]]
+                r_fnd = x_fnd - geom['x_end'][spec.b]      # ~zero at rest
+                ep = {'w': jnp.ones(1), 'r': r_fnd[None], 'jxw': jnp.ones(1)}
+            elif surface_pts_by_coil is None:
+                continue
+            else:
                 surf_pts = surface_pts_by_coil[spec.coil]
                 w_k, r_k = self._clamp_weights_for_spec(
-                    spec, surf_pts, support_dofs,
+                    spec, geom, surf_pts, support_dofs,
                 )
                 jxw_k = (
                     jnp.asarray(jxw_by_coil[spec.coil]).reshape(-1)
                     if jxw_by_coil is not None else jnp.ones_like(w_k)
                 )
-                beam_eps[spec.b].append(EndpointResult(
-                    w=w_k, r=r_k, jxw=jxw_k,
-                    node_side=spec.node_side, coil=spec.coil, tfm=spec.tfm,
-                ))
-
-        # Foundation entries for CF beams (node-2, hard-clamped) — always
-        # present, independent of surface_pts_by_coil.
-        for i in range(self.n_base):
-            for j in range(self.n_beam_cf[i]):
-                b      = self._beam_offsets[i] + self.n_beam_cc[i] + j
-                x_ep   = geom['x_end'][b]                  # = x_foundation[i][j]
-                r_fnd  = x_foundation[i][j] - x_ep         # ~zero at rest
-                beam_eps[b].append(EndpointResult(
-                    w=jnp.ones(1), r=r_fnd[None], jxw=jnp.ones(1),
-                    node_side=1, coil=-1, tfm='none', is_foundation=True,
-                ))
+                ep = {'w': w_k, 'r': r_k, 'jxw': jxw_k}
+            beam_eps[spec.b].append((spec, ep))
 
         return beam_eps
 
     def _spring_stiffness_contributions(
         self,
-        beam_endpoints: list[list[EndpointResult]],
+        beam_endpoints: list[list[tuple[EndpointSpec, dict]]],
     ) -> jax.Array:
         """Per-beam 12×12 spring stiffness blocks (endpoint-diagonal contribution).
 
@@ -1827,7 +1816,7 @@ class SupportBeams(Support):
         With a single ``k_attachment`` modulus, ``K[r, t] == K[t, r]^T``, so
         ``K_ss`` is symmetric (see :attr:`Support.matrix_symmetry`).
 
-        CF foundation entries (``EndpointResult.is_foundation``) are instead
+        CF foundation entries (``EndpointSpec.is_foundation``) are instead
         given a *direct* 6-DOF penalty clamp (``K[t,t] += k_attachment I``,
         ``K[r,r] += k_attachment I``, no moment-arm cross terms): the rest
         moment arm ``r_fnd`` is ~zero by construction, so a moment-arm
@@ -1848,21 +1837,21 @@ class SupportBeams(Support):
         for ep_list in beam_endpoints:
             K = jnp.zeros((12, 12))
 
-            for ep in ep_list:
-                n     = ep.node_side            # 0 or 1
+            for spec, ep in ep_list:
+                n     = spec.node_side          # 0 or 1
                 t_off = 6 * n                   # translation DOF offset (0 or 6)
                 r_off = 6 * n + 3               # rotation DOF offset (3 or 9)
 
-                if ep.is_foundation:
+                if spec.is_foundation:
                     K = K.at[t_off:t_off+3, t_off:t_off+3].add(
                         self.k_attachment * jnp.eye(3))
                     K = K.at[r_off:r_off+3, r_off:r_off+3].add(
                         self.k_attachment * jnp.eye(3))
                     continue
 
-                wjxw = ep.w * ep.jxw                             # (n,)
+                wjxw = ep['w'] * ep['jxw']                       # (n,)
                 w_sum = jnp.sum(wjxw)                            # scalar
-                skews = jax.vmap(_skew)(ep.r)                    # (n, 3, 3)
+                skews = jax.vmap(_skew)(ep['r'])                 # (n, 3, 3)
                 # Weighted sums: Σ (w·JxW)_i [r_i]× and Σ (w·JxW)_i [r_i]×[r_i]×
                 skew_sum  = jnp.einsum('n,nij->ij', wjxw, skews)
                 skew2_sum = jnp.einsum('n,nij->ij', wjxw, skews @ skews)
@@ -1913,7 +1902,7 @@ class SupportBeams(Support):
         geom: dict | None = None,
         *,
         jxw_by_coil: list | None = None,
-        beam_endpoints: list[list[EndpointResult]] | None = None,
+        beam_endpoints: list[list[tuple[EndpointSpec, dict]]] | None = None,
     ) -> jax.Array:
         """Traced COO values for the support-local stiffness block ``K_ss``.
 
@@ -1986,7 +1975,7 @@ class SupportBeams(Support):
     def _assemble_rhs(
         self,
         geom: dict,
-        beam_endpoints: list[list[EndpointResult]],
+        beam_endpoints: list[list[tuple[EndpointSpec, dict]]],
         u_mesh_by_coil: list[jax.Array] | None,
     ) -> jax.Array:
         """Assemble the beam-network right-hand side vector.
@@ -2008,13 +1997,13 @@ class SupportBeams(Support):
         f = jnp.zeros(self.n_support_dofs)
 
         for b, ep_list in enumerate(beam_endpoints):
-            for ep in ep_list:
-                n     = ep.node_side
+            for spec, ep in ep_list:
+                n     = spec.node_side
                 t_off = 6 * n       # translation DOF start
                 r_off = 6 * n + 3  # rotation DOF start
                 dof_base = 12 * b
 
-                if ep.is_foundation:
+                if spec.is_foundation:
                     # Foundation side: RHS from zero-displacement-at-rest
                     # (x_foundation is already the endpoint position at rest,
                     # so r_foundation ≈ 0 and the RHS contribution is zero
@@ -2027,10 +2016,10 @@ class SupportBeams(Support):
                 # displacement is Q u_mesh (Q = I when 'none').
                 if u_mesh_by_coil is None:
                     continue
-                wjxw   = ep.w * ep.jxw                     # (n_surf,)
-                r      = ep.r                              # (n_surf, 3)
-                Q      = self._tfm_Q[ep.tfm]                # (3, 3)
-                u_mesh = u_mesh_by_coil[ep.coil]            # (n_surf, 3)
+                wjxw   = ep['w'] * ep['jxw']               # (n_surf,)
+                r      = ep['r']                           # (n_surf, 3)
+                Q      = self._tfm_Q[spec.tfm]              # (3, 3)
+                u_mesh = u_mesh_by_coil[spec.coil]          # (n_surf, 3)
                 um     = u_mesh @ Q.T                       # Q u_mesh per node
                 # f_t += k_attachment * Σ (w·JxW)_i (Q u_mesh_i)
                 f_trans = self.k_attachment * jnp.einsum('n,nd->d', wjxw, um)

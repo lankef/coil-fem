@@ -18,7 +18,7 @@ import numpy as onp
 from ..geo import CurveRZFourierJAX, make_centroid_frame
 from ..meshing import FramedCurveMeshRectangle
 from ..pipelines import ElasticPipeline
-from .beam_network import EndpointResult, EndpointSpec, SupportBeams, _rodrigues, _skew
+from .beam_network import EndpointSpec, SupportBeams, _rodrigues, _skew
 from .supports import ContinuumMember
 
 
@@ -115,6 +115,17 @@ class SupportBeamsCSR(SupportBeams):
         self._w_sym = 1.0 / (1 + int(stellsym))
         self._csr_options = dict(csr_options)
         self._problem_options = dict(problem_options)
+
+        # Caution 1: beam indices `b` (and hence every EndpointSpec) are only
+        # final after the offset rebuild below; SupportBeams.__init__ sees the
+        # pre-CR numbering and `_n_beam_cr` is unset there.  Anything derived
+        # from the spec lists (e.g. a future cache) must be built lazily or
+        # after this block, never in the parent constructor.
+        # Caution 2: with stellsym, `_csr_endpoint_specs` emits two specs per
+        # CR ring end that differ only in `tfm` ('none' / 'flip_half'); both
+        # are real springs.  Never dedupe specs by (b, node_side) or
+        # (b, coil), and select x_ep by node_side alone -- `tfm` is applied
+        # to the surface points, not x_ep.
 
         # Rebuild beam offsets: coil-major CC → CF → CR, then wrap.
         _per_coil = [
@@ -676,24 +687,21 @@ class SupportBeamsCSR(SupportBeams):
     # Endpoints
     # ========================================================================
 
-    def _endpoint_specs(self, geom: dict, gamma3: jax.Array):
+    def _endpoint_specs(self):
         """Coil-coupled endpoints including CR coil-side attachments."""
         specs: list[EndpointSpec] = []
 
         def append_cc_group(g, b):
             start_idx, end_idx, end_tfm = self._cc_groups[g]
             for j in range(self.n_beam_cc[g]):
-                g3 = gamma3[b]
                 specs.append(EndpointSpec(
                     b=b, coil_origin=g, j_local=j,
                     node_side=0, coil=start_idx,
-                    x_ep=geom['x_start'][b], gamma3=g3,
                     sign_x=True, tfm='none',
                 ))
                 specs.append(EndpointSpec(
                     b=b, coil_origin=g, j_local=j,
                     node_side=1, coil=end_idx,
-                    x_ep=geom['x_end'][b], gamma3=g3,
                     sign_x=False, tfm=end_tfm,
                 ))
                 b += 1
@@ -707,8 +715,12 @@ class SupportBeamsCSR(SupportBeams):
                 specs.append(EndpointSpec(
                     b=b, coil_origin=i, j_local=j_local,
                     node_side=0, coil=i,
-                    x_ep=geom['x_start'][b], gamma3=gamma3[b],
                     sign_x=True, tfm='none',
+                ))
+                specs.append(EndpointSpec(
+                    b=b, coil_origin=i, j_local=j_local,
+                    node_side=1, coil=-1,
+                    sign_x=False, tfm='none', is_foundation=True,
                 ))
                 b += 1
             for j in range(self._n_beam_cr):
@@ -716,7 +728,6 @@ class SupportBeamsCSR(SupportBeams):
                 specs.append(EndpointSpec(
                     b=b, coil_origin=i, j_local=j_local,
                     node_side=0, coil=i,
-                    x_ep=geom['x_start'][b], gamma3=gamma3[b],
                     sign_x=True, tfm='none',
                 ))
                 b += 1
@@ -729,9 +740,8 @@ class SupportBeamsCSR(SupportBeams):
             specs_by_coil.setdefault(spec.coil, []).append(spec)
         return specs, specs_by_coil
 
-    def _csr_endpoint_specs(self, geom: dict) -> list[EndpointSpec]:
+    def _csr_endpoint_specs(self) -> list[EndpointSpec]:
         """Ring-side CR endpoints (``coil=-2``); plus flip_half images."""
-        gamma3 = geom['gamma3']
         specs: list[EndpointSpec] = []
         for i in range(self.n_base):
             for j in range(self._n_beam_cr):
@@ -745,14 +755,12 @@ class SupportBeamsCSR(SupportBeams):
                 specs.append(EndpointSpec(
                     b=b, coil_origin=i, j_local=j_local,
                     node_side=1, coil=-2,
-                    x_ep=geom['x_end'][b], gamma3=gamma3[b],
                     sign_x=False, tfm='none',
                 ))
                 if self.stellsym:
                     specs.append(EndpointSpec(
                         b=b, coil_origin=i, j_local=j_local,
                         node_side=1, coil=-2,
-                        x_ep=geom['x_end'][b], gamma3=gamma3[b],
                         sign_x=False, tfm='flip_half',
                     ))
         return specs
@@ -765,7 +773,7 @@ class SupportBeamsCSR(SupportBeams):
         support_dofs: dict,
         surface_pts_by_coil: list[jax.Array],
         jxw_by_coil: list | None = None,
-    ) -> list[list[EndpointResult]]:
+    ) -> list[list[tuple[EndpointSpec, dict]]]:
         """Coil-side endpoints plus ring-side springs (``w_sym``-scaled jxw)."""
         beam_eps = SupportBeams._endpoint_weights_and_r(
             self, curves, geom, gamma3, support_dofs,
@@ -779,13 +787,11 @@ class SupportBeamsCSR(SupportBeams):
         csr_jxw = csr_jxw * jnp.asarray(self._csr_endcap_mask_flat)
         w_sym = self._w_sym
 
-        for spec in self._csr_endpoint_specs(geom):
-            w_k, r_k = self._clamp_weights_for_spec(spec, csr_surf, support_dofs)
-            beam_eps[spec.b].append(EndpointResult(
-                w=w_k, r=r_k,
-                jxw=csr_jxw * w_sym,
-                node_side=spec.node_side, coil=spec.coil, tfm=spec.tfm,
-            ))
+        for spec in self._csr_endpoint_specs():
+            w_k, r_k = self._clamp_weights_for_spec(spec, geom, csr_surf, support_dofs)
+            beam_eps[spec.b].append(
+                (spec, {'w': w_k, 'r': r_k, 'jxw': csr_jxw * w_sym})
+            )
         return beam_eps
 
     # ========================================================================
@@ -893,7 +899,7 @@ class SupportBeamsCSR(SupportBeams):
         geom: dict | None = None,
         *,
         jxw_by_coil: list | None = None,
-        beam_endpoints: list[list[EndpointResult]] | None = None,
+        beam_endpoints: list[list[tuple[EndpointSpec, dict]]] | None = None,
     ) -> jax.Array:
         """COO values: beams + reduced CSR stiffness + beam↔CSR springs."""
         if geom is None:
@@ -911,8 +917,8 @@ class SupportBeamsCSR(SupportBeams):
         csr_surf = self._csr_pipeline.surface_quad_points(csr_pts)
         # Attachment weights on the ring surface.
         w_a = jnp.zeros(csr_surf.shape[0])
-        for spec in self._csr_endpoint_specs(geom):
-            w_k, _ = self._clamp_weights_for_spec(spec, csr_surf, support_dofs)
+        for spec in self._csr_endpoint_specs():
+            w_k, _ = self._clamp_weights_for_spec(spec, geom, csr_surf, support_dofs)
             w_a = w_a + w_k
         w_g = jnp.zeros_like(w_a)
         support_k = (
@@ -966,8 +972,8 @@ class SupportBeamsCSR(SupportBeams):
         k = self.k_attachment
 
         V_parts: list = []
-        for spec in self._csr_endpoint_specs(geom):
-            w_k, r_k = self._clamp_weights_for_spec(spec, csr_surf, support_dofs)
+        for spec in self._csr_endpoint_specs():
+            w_k, r_k = self._clamp_weights_for_spec(spec, geom, csr_surf, support_dofs)
             Q = jnp.asarray(self._tfm_Q[spec.tfm])
             Qinv = Q.T
 
@@ -1053,8 +1059,8 @@ class SupportBeamsCSR(SupportBeams):
         )
         csr_surf = geom['csr_points'][surf_idx]
         w_a = jnp.zeros(csr_surf.shape[0])
-        for spec in self._csr_endpoint_specs(geom):
-            w_k, _ = self._clamp_weights_for_spec(spec, csr_surf, support_dofs)
+        for spec in self._csr_endpoint_specs():
+            w_k, _ = self._clamp_weights_for_spec(spec, geom, csr_surf, support_dofs)
             w_a = w_a + w_k
         w_g = jnp.zeros_like(w_a)
 
