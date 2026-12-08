@@ -158,7 +158,9 @@ class Support:
         """No-op; returns empty state dict."""
         return {}
 
-    def beam_geometry(self, curves_jax: list, support_dofs: dict) -> dict | None:
+    def beam_geometry(
+        self, curves_jax: list, support_dofs: dict, surface: tuple | None = None,
+    ) -> dict | None:
         """Precomputed beam geometry bundle; ``None`` for uncoupled supports.
 
         Subclasses that benefit from single-pass geometry computation (e.g.
@@ -173,6 +175,9 @@ class Support:
             Differentiable centreline curves for all base coils.
         support_dofs : dict
             Optimisable support parameters.
+        surface : tuple or None
+            Optional precomputed coil surface data; unused by uncoupled
+            supports.
 
         Returns
         -------

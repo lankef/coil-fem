@@ -94,6 +94,7 @@ def _make_csr(
     k_attachment: float = 1e8,
     k_clamp: float = 0.0,
     n_phi: int = 4,
+    attachment_fn=_uniform_clamp,
 ) -> SupportBeamsCSR:
     beam_options = {
         'n_beam_cc': n_beam_cc,
@@ -110,7 +111,7 @@ def _make_csr(
         beam_options=beam_options,
         n_base=n_base,
         cross_section_fn=_section_fn_with_cr(),
-        attachment_fn=_uniform_clamp,
+        attachment_fn=attachment_fn,
         csr_options=_csr_options(nfp=nfp, n_phi=n_phi),
         problem_options={'solver': 'umfpack'},
         fixed_clamp_options=fco,
@@ -163,11 +164,11 @@ def _bind_one_coil(sb: SupportBeamsCSR, R: float = 1.2):
     mesh = FramedCurveMeshRectangle(
         fc, 0.15, 0.15, n_grid_1=1, n_grid_2=1,
     )
-    sb.bind_coil_meshes([mesh])
     pipe = ElasticPipeline(
         mesh, [{'E': 200e9, 'nu': 0.3}], (0.0, 0.0, 0.0),
         {'solver': 'umfpack'},
     )
+    sb.bind_coil_meshes([pipe])
     pts = mesh.mesh_points_from_dofs(curve.dofs)
     surf = pipe.surface_quad_points(pts)
     jxw = pipe.problem.surface_jxw(pts)
@@ -450,7 +451,9 @@ def test_w_sym_and_flip_image_specs():
     curves1 = [_make_circle(N=8, R=1.2)]
     fc = make_centroid_frame(curves1[0])
     mesh = FramedCurveMeshRectangle(fc, 0.15, 0.15, n_grid_1=1, n_grid_2=1)
-    sb1.bind_coil_meshes([mesh])
+    sb1.bind_coil_meshes([ElasticPipeline(
+        mesh, [{'E': 200e9, 'nu': 0.3}], (0.0, 0.0, 0.0), {'solver': 'umfpack'},
+    )])
     sd1 = _support_dofs_cr(sb1)
     sd1['phis_start_cc'] = [jnp.zeros(0), jnp.zeros(n_wrap)]
     sd1['phis_end_cc'] = [jnp.zeros(0), jnp.zeros(n_wrap)]
@@ -459,6 +462,30 @@ def test_w_sym_and_flip_image_specs():
     specs1 = sb1._csr_endpoint_specs()
     assert len(specs1) == 2
     assert {s.tfm for s in specs1} == {'none', 'flip_half'}
+
+
+def _patch_clamp(surface_pts_beam_frame, dofs, sign_x, constants):
+    """Soft ball of radius 0.2 about the endpoint, on the beam-facing half-space."""
+    x, y, z = surface_pts_beam_frame.T
+    s = 1.0 if sign_x else -1.0
+    return (jax.nn.sigmoid(s * x / 0.005)
+            * jax.nn.sigmoid((0.2**2 - x**2 - y**2 - z**2) / 0.005))
+
+
+def test_cr_ring_end_station_interior():
+    """CR beam: coil- and ring-side centroid stations lie strictly inside the chord."""
+    sb = _make_csr(nfp=2, n_beam_cr=1, n_phi=16, attachment_fn=_patch_clamp)
+    curve = _make_circle(N=32, R=1.2)
+    mesh = FramedCurveMeshRectangle(
+        make_centroid_frame(curve), 0.15, 0.15, n_grid_1=2, n_grid_2=2,
+    )
+    sb.bind_coil_meshes([ElasticPipeline(
+        mesh, [{'E': 200e9, 'nu': 0.3}], (0.0, 0.0, 0.0), {'solver': 'umfpack'},
+    )])
+    sd = _support_dofs_cr(sb, phi_start=0.0, phi_end=0.1)
+    geom = sb.beam_geometry([curve], sd)
+    xi_s, xi_e = float(geom['xi_start'][0]), float(geom['xi_end'][0])
+    assert 0.0 < xi_s < xi_e < 1.0
 
 
 def test_w_sym_scales_reduced_ring_values():

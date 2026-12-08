@@ -21,7 +21,7 @@ import numpy as onp
 
 from .supports import Support
 from ..geo.curve_jax import CurveXYZFourierJAX
-from ..utils import cubic_hermite_interp
+from ..utils import euler_bernoulli_deflection
 
 
 # ============================================================================
@@ -398,11 +398,9 @@ class SupportBeams(Support):
         # Pre-build the static COO index arrays (I and J are loop-invariant).
         self._support_I, self._support_J = self._build_static_ij()
 
-        # Coil section metadata for surface-exit / L_eff (set by bind_coil_meshes).
-        self._coil_framed_templates = None
-        self._coil_is_disk = None
-        self._coil_a = None  # w1 (rect) or radius (disk)
-        self._coil_b = None  # w2 (rect) or radius (disk)
+        # Coil pipelines for the attachment-centroid stations / L_eff
+        # (set by bind_coil_meshes).
+        self._coil_pipelines = None
 
         # JIT-compile hot paths once topology is fixed.  `support_values` and
         # `coupling_values` are intentionally left un-jitted here: they are
@@ -652,178 +650,85 @@ class SupportBeams(Support):
             return pts @ Q          # row-vector form of Q^T @ p
         return pts @ Q.T            # row-vector form of Q @ p
 
-    def bind_coil_meshes(self, meshes: list) -> None:
-        """Bind coil cross-section metadata for effective beam length.
+    def bind_coil_meshes(self, pipelines: list) -> None:
+        """Bind the coil FE pipelines used for the beam free-span stations.
 
-        Stores per-coil framed-curve templates and section extents used by
-        :meth:`beam_geometry` to compute surface-exit parameters
-        ``xi_start`` / ``xi_end`` and ``L_eff``.  Called from
-        :class:`~coil_fem.coil_fem.CoilFEM` after meshes are built.  Without
-        this call, ``L_eff`` falls back to the centerline chord ``L``.
+        :meth:`beam_geometry` uses the bound pipelines to evaluate each coil's
+        surface quadrature points and ``JxW`` when no ``surface`` is passed,
+        so that ``xi_start`` / ``xi_end`` and ``L_eff`` follow the attachment
+        weights.  Called from :class:`~coil_fem.coil_fem.CoilFEM` after the
+        pipelines are built.  Without this call (and without ``surface``),
+        ``L_eff`` falls back to the centerline chord ``L``.
 
         Parameters
         ----------
-        meshes : list[FramedCurveMesh]
-            One mesh per base coil (same order as ``curves_jax``).
+        pipelines : list[ElasticPipeline]
+            One pipeline per base coil (same order as ``curves_jax``); each
+            carries its mesh as ``pipeline.mesh``.
         """
-        if len(meshes) != self.n_base:
+        if len(pipelines) != self.n_base:
             raise ValueError(
-                f"bind_coil_meshes: expected {self.n_base} meshes, "
-                f"got {len(meshes)}."
+                f"bind_coil_meshes: expected {self.n_base} pipelines, "
+                f"got {len(pipelines)}."
             )
-        is_disk, a, b = [], [], []
-        templates = []
-        for m in meshes:
-            templates.append(m.framed_curve)
-            if m.shape == 'disk':
-                is_disk.append(True)
-                a.append(float(m.radius))
-                b.append(float(m.radius))
-            elif m.shape == 'rect':
-                is_disk.append(False)
-                a.append(float(m.w1_outer))
-                b.append(float(m.w2_outer))
-            else:
-                raise ValueError(
-                    f"bind_coil_meshes: unsupported mesh shape {m.shape!r}."
-                )
-        self._coil_framed_templates = tuple(templates)
-        self._coil_is_disk = np.asarray(is_disk, dtype=bool)
-        self._coil_a = np.asarray(a, dtype=np.float64)
-        self._coil_b = np.asarray(b, dtype=np.float64)
-        # Re-JIT so the bound section metadata is picked up at trace time.
-        self.beam_geometry = jax.jit(self.beam_geometry)
+        self._coil_pipelines = tuple(pipelines)
+        # Re-JIT from the class method so no trace cached before binding is reused.
+        cls = type(self)
+        self.beam_geometry = jax.jit(cls.beam_geometry.__get__(self, cls))
 
-    @staticmethod
-    def _xi_surface_exit(
-        d: jax.Array,
-        p: jax.Array,
-        q: jax.Array,
-        a: jax.Array,
-        b: jax.Array,
-        is_disk: jax.Array,
-    ) -> jax.Array:
-        """Normalized chord station where the ray exits the coil surface.
-
-        For a rectangular section, surface is ``max(|u|, |v|) = 1`` with
-        ``u = 2 (d·p)/a``, ``v = 2 (d·q)/b``.  For a disk of radius ``a``,
-        surface is ``sqrt(u² + v²) = 1`` with ``u = (d·p)/a``, ``v = (d·q)/a``.
-
-        """
-        dp = jnp.sum(d * p, axis=-1)
-        dq = jnp.sum(d * q, axis=-1)
-        # A floor of ``1e-3`` is added to each denominator so grazing chords
-        # (nearly tangent to the coil) stay finite under reverse-mode AD.
-        xi_rect = 1.0 / (
-            jnp.maximum(jnp.abs(2.0 * dp / a), jnp.abs(2.0 * dq / b)) + 1e-3
-        )
-        xi_disk = a / (jnp.sqrt(dp * dp + dq * dq) + 1e-3)
-        return jnp.where(is_disk, xi_disk, xi_rect)
-
-    def _surface_exit_params(
+    def _attachment_stations(
         self,
         curves_jax: list,
         support_dofs: dict,
-        x_start: jax.Array,
-        x_end: jax.Array,
-        L: jax.Array,
+        geom: dict,
+        surface: tuple | None,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Closed-form ``xi_start``, ``xi_end``, ``L_eff`` for every beam.
+        """Attachment-centroid ``xi_start``, ``xi_end``, ``L_eff`` for every beam.
 
-        When coil meshes have not been bound, returns ``(0, 1, L)``.
-        Computed exits are clipped to ``[0, 1]`` so the free span stays on
-        the centerline chord even for grazing (near-tangent) attachments.
+        Each endpoint's station is the chord projection of its
+        ``w_attach · JxW``-weighted surface centroid.  ``geom`` needs the chord
+        and ``gamma3`` (plus ``csr_points`` for :class:`SupportBeamsCSR`).
+        Returns ``(0, 1, L)`` when no ``surface`` is given and no pipelines
+        are bound.
         """
+        L = geom['L']
         n = L.shape[0]
-        if self._coil_framed_templates is None:
-            return jnp.zeros(n), jnp.ones(n), L
-
-        fcs = [
-            tmpl.with_dofs(c.dofs)
-            for tmpl, c in zip(self._coil_framed_templates, curves_jax)
-        ]
-        is_disk = jnp.asarray(self._coil_is_disk)
-        a_all = jnp.asarray(self._coil_a)
-        b_all = jnp.asarray(self._coil_b)
-
-        phis_start_cc = support_dofs['phis_start_cc']
-        phis_end_cc = support_dofs['phis_end_cc']
-        phis_start_cf = support_dofs['phis_start_cf']
-
-        xi_s_list, xi_e_list = [], []
-        b0 = 0
-
-        def append_cc_group(g):
-            nonlocal b0
-            n_g = self.n_beam_cc[g]
-            if n_g == 0:
-                return
-            start_idx, end_idx, end_tfm = self._cc_groups[g]
-            sl = slice(b0, b0 + n_g)
-            d = x_end[sl] - x_start[sl]
-            _, p_s, q_s = fcs[start_idx].rotated_frame_eval(phis_start_cc[g])
-            _, p_e, q_e = fcs[end_idx].rotated_frame_eval(phis_end_cc[g])
-            p_e = self._apply_end_transform(p_e, end_tfm)
-            q_e = self._apply_end_transform(q_e, end_tfm)
-            xi_s_list.append(self._xi_surface_exit(
-                d, p_s, q_s, a_all[start_idx], b_all[start_idx], is_disk[start_idx],
-            ))
-            xi_e_list.append(
-                1.0 - self._xi_surface_exit(
-                    d, p_e, q_e, a_all[end_idx], b_all[end_idx], is_disk[end_idx],
-                )
+        if surface is None:
+            if self._coil_pipelines is None:
+                return jnp.zeros(n), jnp.ones(n), L
+            pts = [
+                p.mesh.mesh_points_from_dofs(c.dofs)
+                for p, c in zip(self._coil_pipelines, curves_jax)
+            ]
+            surface = (
+                [p.surface_quad_points(x) for p, x in zip(self._coil_pipelines, pts)],
+                [p.problem.surface_jxw(x) for p, x in zip(self._coil_pipelines, pts)],
             )
-            b0 += n_g
+        beam_eps = self._endpoint_weights_and_r(
+            curves_jax, geom, geom['gamma3'], support_dofs, *surface,
+        )
 
-        for i in range(self.n_base):
-            append_cc_group(i)
-            n_cf = self.n_beam_cf[i]
-            if n_cf > 0:
-                sl = slice(b0, b0 + n_cf)
-                d = x_end[sl] - x_start[sl]
-                _, p_s, q_s = fcs[i].rotated_frame_eval(phis_start_cf[i])
-                xi_s_list.append(self._xi_surface_exit(
-                    d, p_s, q_s, a_all[i], b_all[i], is_disk[i],
-                ))
-                xi_e_list.append(jnp.ones(n_cf))
-                b0 += n_cf
+        d = geom['x_end'] - geom['x_start']
+        dd = jnp.sum(d * d, axis=1)
+        dxi = [[jnp.zeros(()) for _ in range(n)] for _ in range(2)]
+        for b, ep_list in enumerate(beam_eps):
+            # Sum over every spec of an end: stellsym CSR ring ends carry a
+            # 'none' and a 'flip_half' spring.
+            sums = {}
+            for spec, ep in ep_list:
+                if spec.is_foundation:
+                    continue
+                wj = ep['w'] * ep['jxw']
+                S, M = sums.get(spec.node_side, (0.0, 0.0))
+                sums[spec.node_side] = (S + jnp.sum(wj), M + wj @ ep['r'])
+            for side, (S, M) in sums.items():
+                ok = S > 1e-30
+                S_safe = jnp.where(ok, S, 1.0)
+                dxi[side][b] = jnp.where(ok, (M @ d[b]) / (S_safe * dd[b]), 0.0)
 
-        if self.stellsym:
-            append_cc_group(self.n_base)
-
-        # CS beams: independent masters after wrap CC.
-        if self.n_beam_cs > 0:
-            phis_start_cs = support_dofs['phis_start_cs']
-            phis_end_cs = support_dofs['phis_end_cs']
-            for j, ((i0, i1), side) in enumerate(
-                zip(self.i_beam_cs, self.s_beam_cs)
-            ):
-                end_tfm = 'flip' if side else 'flip_half'
-                sl = slice(b0, b0 + 1)
-                d = x_end[sl] - x_start[sl]
-                _, p_s, q_s = fcs[i0].rotated_frame_eval(
-                    jnp.atleast_1d(phis_start_cs[j]),
-                )
-                _, p_e, q_e = fcs[i1].rotated_frame_eval(
-                    jnp.atleast_1d(phis_end_cs[j]),
-                )
-                p_e = self._apply_end_transform(p_e, end_tfm)
-                q_e = self._apply_end_transform(q_e, end_tfm)
-                xi_s_list.append(self._xi_surface_exit(
-                    d, p_s, q_s, a_all[i0], b_all[i0], is_disk[i0],
-                ))
-                xi_e_list.append(
-                    1.0 - self._xi_surface_exit(
-                        d, p_e, q_e, a_all[i1], b_all[i1], is_disk[i1],
-                    )
-                )
-                b0 += 1
-
-        # Clipping to [0,1] ensures that when the coil-beam 
-        # angle is small, and the beam has high-curvature,
-        # the beam does not "protrude" outside the coil surface. 
-        xi_start = jnp.clip(jnp.concatenate(xi_s_list, axis=0), 0.0, 1.0)
-        xi_end = jnp.clip(jnp.concatenate(xi_e_list, axis=0), 0.0, 1.0)
+        # Clipping to [0, 1] keeps the free span on the centerline chord.
+        xi_start = jnp.clip(jnp.stack(dxi[0]), 0.0, 1.0)
+        xi_end = jnp.clip(1.0 + jnp.stack(dxi[1]), 0.0, 1.0)
         L_eff = jnp.maximum(L * (xi_end - xi_start), 1e-3 * L)
         return xi_start, xi_end, L_eff
 
@@ -1113,16 +1018,22 @@ class SupportBeams(Support):
         self,
         curves_jax: list,
         support_dofs: dict,
+        surface: tuple | None = None,
     ) -> dict:
         """Compute all per-beam geometry arrays in one traced call.
 
         Builds rest chords (endpoints, lengths, tangents), per-beam
-        direction-cosine matrices ``gamma3``, and — when coil meshes have
-        been bound via :meth:`bind_coil_meshes` — surface-exit parameters
-        ``xi_start`` / ``xi_end`` and the effective stiffness length
+        direction-cosine matrices ``gamma3``, and the free-span stations
+        ``xi_start`` / ``xi_end`` with the effective stiffness length
         ``L_eff``.  Callers should compute this once and pass the result to
         :meth:`compute_weights`, :meth:`support_values`, and
         :meth:`coupling_values` as ``geom``.
+
+        Each station is the chord projection of the endpoint's
+        ``w_attach · JxW``-weighted surface centroid, so it follows
+        :attr:`attachment_fn`.  It needs coil surface data: ``surface`` when
+        given, else the pipelines bound via :meth:`bind_coil_meshes`; with
+        neither, ``(xi_start, xi_end, L_eff) = (0, 1, L)``.
 
         Parameters
         ----------
@@ -1131,6 +1042,10 @@ class SupportBeams(Support):
         support_dofs : dict
             Traced support DOF pytree (attachment phis, ``x_foundation``,
             ``thetas_orientation_*``, …).
+        surface : tuple of (list[jax.Array], list[jax.Array]) or None
+            Precomputed per-coil surface quadrature points ``(n_sq_i, 3)`` and
+            ``JxW`` ``(num_sel_i, n_fq)``, as used by the solve.  ``None``
+            evaluates them from the bound pipelines.
 
         Returns
         -------
@@ -1144,11 +1059,19 @@ class SupportBeams(Support):
         * ``'t_coil_end'``  : (N_beams, 3) — coil tangent at node-2 for CC;
           zeros for CF.
         * ``'gamma3'``      : (N_beams, 3, 3) — DCMs (columns: local x/y/z).
-        * ``'xi_start'``    : (N_beams,) — chord station at start-coil surface.
-        * ``'xi_end'``      : (N_beams,) — chord station at end-coil surface
-          (or ``1`` for CF foundation).
+        * ``'xi_start'``    : (N_beams,) — chord station of the node-1
+          attachment centroid.
+        * ``'xi_end'``      : (N_beams,) — chord station of the node-2
+          attachment centroid (``1`` for the CF foundation end).
         * ``'L_eff'``       : (N_beams,) — free length for beam stiffness
-          (``L`` when meshes are unbound).
+          (``L`` when no surface data is available).
+
+        Notes
+        -----
+        A ball-shaped attachment such as
+        :func:`~coil_fem.presets.cross_section_fns.wrap_attachment` puts the
+        centroid near the centreline, so its stations are close to ``0`` /
+        ``1``.
         """
         phis_start_cc = support_dofs['phis_start_cc']
         phis_end_cc   = support_dofs['phis_end_cc']
@@ -1286,10 +1209,7 @@ class SupportBeams(Support):
             y_local = y_local / (jnp.linalg.norm(y_local) + 1e-300)
             return jnp.stack([x_local, y_local, z_local], axis=1)
 
-        xi_start, xi_end, L_eff = self._surface_exit_params(
-            curves_jax, support_dofs, x_start, x_end, L,
-        )
-        return {
+        geom = {
             'x_start':      x_start,
             'x_end':        x_end,
             't_beam':       t_beam,
@@ -1297,10 +1217,11 @@ class SupportBeams(Support):
             't_coil_start': t_coil_start,
             't_coil_end':   t_coil_end,
             'gamma3':       jax.vmap(single_dcm)(t_beam, t_coil_start, thetas),
-            'xi_start':     xi_start,
-            'xi_end':       xi_end,
-            'L_eff':        L_eff,
         }
+        geom['xi_start'], geom['xi_end'], geom['L_eff'] = (
+            self._attachment_stations(curves_jax, support_dofs, geom, surface)
+        )
+        return geom
 
     # ============================================================================
     # Support-ABC hook implementations
@@ -1493,10 +1414,10 @@ class SupportBeams(Support):
         L_b = _col(L)
 
         u_ax = (1 - xi_b) * _col(t1[:, 0]) + xi_b * _col(t2[:, 0])
-        v = cubic_hermite_interp(xi_b, L_b, _col(t1[:, 1]), _col(r1[:, 2]),
-                                  _col(t2[:, 1]), _col(r2[:, 2]))
-        w = cubic_hermite_interp(xi_b, L_b, _col(t1[:, 2]), -_col(r1[:, 1]),
-                                  _col(t2[:, 2]), -_col(r2[:, 1]))
+        v = euler_bernoulli_deflection(xi_b, L_b, _col(t1[:, 1]), _col(r1[:, 2]),
+                                        _col(t2[:, 1]), _col(r2[:, 2]))
+        w = euler_bernoulli_deflection(xi_b, L_b, _col(t1[:, 2]), -_col(r1[:, 1]),
+                                        _col(t2[:, 2]), -_col(r2[:, 1]))
 
         d_local = jnp.stack([u_ax, v, w], axis=-1)                # (N, *rest, 3)
         # Local -> global.

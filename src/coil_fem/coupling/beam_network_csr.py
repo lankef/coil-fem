@@ -191,7 +191,6 @@ class SupportBeamsCSR(SupportBeams):
             phi_span=1.0 / self._nfp,
             n_phi=n_phi,
         )
-        self._csr_framed_template = self.csr_mesh.framed_curve
         self._csr_a = w1
         self._csr_b = w2
 
@@ -440,12 +439,16 @@ class SupportBeamsCSR(SupportBeams):
     # Geometry
     # ========================================================================
 
-    def beam_geometry(self, curves_jax: list, support_dofs: dict) -> dict:
+    def beam_geometry(
+        self, curves_jax: list, support_dofs: dict, surface: tuple | None = None,
+    ) -> dict:
         """Per-beam geometry including CR beams and CSR mesh points.
 
         CR keys (``phis_start_cr``, ``phis_end_cr``,
         ``thetas_orientation_cr``) are ``(n_base, n_beam_cr)`` arrays;
-        row ``i`` is coil ``i``.
+        row ``i`` is coil ``i``.  ``surface`` is as in
+        :meth:`SupportBeams.beam_geometry`; the CR ring-end stations use the
+        CSR mesh surface.
         """
         phis_start_cc = support_dofs['phis_start_cc']
         phis_end_cc = support_dofs['phis_end_cc']
@@ -571,10 +574,7 @@ class SupportBeamsCSR(SupportBeams):
             y_local = y_local / (jnp.linalg.norm(y_local) + 1e-300)
             return jnp.stack([x_local, y_local, z_local], axis=1)
 
-        xi_start, xi_end, L_eff = self._surface_exit_params(
-            curves_jax, support_dofs, x_start, x_end, L,
-        )
-        return {
+        geom = {
             'x_start': x_start,
             'x_end': x_end,
             't_beam': t_beam,
@@ -582,106 +582,14 @@ class SupportBeamsCSR(SupportBeams):
             't_coil_start': t_coil_start,
             't_coil_end': t_coil_end,
             'gamma3': jax.vmap(single_dcm)(t_beam, t_coil_start, thetas),
-            'xi_start': xi_start,
-            'xi_end': xi_end,
-            'L_eff': L_eff,
             'csr_points': csr_points,
         }
-
-    def _surface_exit_params(
-        self,
-        curves_jax: list,
-        support_dofs: dict,
-        x_start: jax.Array,
-        x_end: jax.Array,
-        L: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """``xi_start`` / ``xi_end`` / ``L_eff`` including CR beams."""
-        n = L.shape[0]
-        if self._coil_framed_templates is None:
-            return jnp.zeros(n), jnp.ones(n), L
-
-        fcs = [
-            tmpl.with_dofs(c.dofs)
-            for tmpl, c in zip(self._coil_framed_templates, curves_jax)
-        ]
-        is_disk = jnp.asarray(self._coil_is_disk)
-        a_all = jnp.asarray(self._coil_a)
-        b_all = jnp.asarray(self._coil_b)
-
-        phis_start_cc = support_dofs['phis_start_cc']
-        phis_end_cc = support_dofs['phis_end_cc']
-        phis_start_cf = support_dofs['phis_start_cf']
-        phis_start_cr = support_dofs['phis_start_cr']
-        phis_end_cr = support_dofs['phis_end_cr']
-
-        csr_dofs = support_dofs['csr_curve_dofs']
-        csr_fc = self._csr_framed_template.with_dofs(csr_dofs)
-
-        xi_s_list, xi_e_list = [], []
-        b0 = 0
-
-        def append_cc_group(g):
-            nonlocal b0
-            n_g = self.n_beam_cc[g]
-            if n_g == 0:
-                return
-            start_idx, end_idx, end_tfm = self._cc_groups[g]
-            sl = slice(b0, b0 + n_g)
-            d = x_end[sl] - x_start[sl]
-            _, p_s, q_s = fcs[start_idx].rotated_frame_eval(phis_start_cc[g])
-            _, p_e, q_e = fcs[end_idx].rotated_frame_eval(phis_end_cc[g])
-            p_e = self._apply_end_transform(p_e, end_tfm)
-            q_e = self._apply_end_transform(q_e, end_tfm)
-            xi_s_list.append(self._xi_surface_exit(
-                d, p_s, q_s, a_all[start_idx], b_all[start_idx], is_disk[start_idx],
-            ))
-            xi_e_list.append(
-                1.0 - self._xi_surface_exit(
-                    d, p_e, q_e, a_all[end_idx], b_all[end_idx], is_disk[end_idx],
-                )
-            )
-            b0 += n_g
-
-        for i in range(self.n_base):
-            append_cc_group(i)
-            n_cf = self.n_beam_cf[i]
-            if n_cf > 0:
-                sl = slice(b0, b0 + n_cf)
-                d = x_end[sl] - x_start[sl]
-                _, p_s, q_s = fcs[i].rotated_frame_eval(phis_start_cf[i])
-                xi_s_list.append(self._xi_surface_exit(
-                    d, p_s, q_s, a_all[i], b_all[i], is_disk[i],
-                ))
-                xi_e_list.append(jnp.ones(n_cf))
-                b0 += n_cf
-
-            n_cr = self._n_beam_cr
-            if n_cr > 0:
-                sl = slice(b0, b0 + n_cr)
-                d = x_end[sl] - x_start[sl]
-                _, p_s, q_s = fcs[i].rotated_frame_eval(phis_start_cr[i])
-                _, p_e, q_e = csr_fc.rotated_frame_eval(phis_end_cr[i])
-                xi_s_list.append(self._xi_surface_exit(
-                    d, p_s, q_s, a_all[i], b_all[i], is_disk[i],
-                ))
-                xi_e_list.append(
-                    1.0 - self._xi_surface_exit(
-                        d, p_e, q_e,
-                        jnp.asarray(self._csr_a),
-                        jnp.asarray(self._csr_b),
-                        jnp.asarray(False),
-                    )
-                )
-                b0 += n_cr
-
-        if self.stellsym:
-            append_cc_group(self.n_base)
-
-        xi_start = jnp.clip(jnp.concatenate(xi_s_list, axis=0), 0.0, 1.0)
-        xi_end = jnp.clip(jnp.concatenate(xi_e_list, axis=0), 0.0, 1.0)
-        L_eff = jnp.maximum(L * (xi_end - xi_start), 1e-3 * L)
-        return xi_start, xi_end, L_eff
+        # Ring-side CR stations come from the ring springs appended by
+        # _endpoint_weights_and_r.
+        geom['xi_start'], geom['xi_end'], geom['L_eff'] = (
+            self._attachment_stations(curves_jax, support_dofs, geom, surface)
+        )
+        return geom
 
     # ========================================================================
     # Endpoints

@@ -196,7 +196,7 @@ Two kinds of data bundles appear in this codebase; use the correct container for
 
 **Traced bundles** (vary per optimisation step, flow through JAX autodiff):
 - Use plain `dict` or `NamedTuple`.  Both are JAX pytrees.
-- Example: `geom` dict returned by `SupportBeams.beam_geometry(curves_jax, support_dofs)` contains endpoint positions, lengths, DCMs, and (when meshes are bound) `L_eff` — all traced arrays.
+- Example: `geom` dict returned by `SupportBeams.beam_geometry(curves_jax, support_dofs, surface=None)` contains endpoint positions, lengths, DCMs, and the free-span stations `xi_start` / `xi_end` / `L_eff` — all traced arrays. Each station is the chord projection of the endpoint's `w_attach · JxW`-weighted surface centroid; the coil surface comes from `surface` (passed by the solve paths) or from the pipelines bound via `bind_coil_meshes(pipelines)`, else `(0, 1, L)`.
 - Example: `support_dofs` passed to solvers and metrics.
 - **Never freeze `beam_geometry` in the monolithic constraint VJP** (nested `merged_solve` `_bwd` inside `build_monolithic_static` in `coupling/drivers.py`). Attachment DOFs (`phis_*`, etc.) enter `K_ss`/`K_cs`/`K_sc` through that geom; freezing it breaks `dJ` / Taylor tests. Forward-only geom sharing in `_solve_all` is fine; for memory use `jax.checkpoint`/remat, not a freeze.
 

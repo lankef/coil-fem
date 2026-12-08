@@ -18,6 +18,7 @@ jax.config.update("jax_enable_x64", True)
 
 from coil_fem.geo import CurveXYZFourierJAX, make_framed_curve
 from coil_fem.meshing import FramedCurveMeshRectangle
+from coil_fem.pipelines import ElasticPipeline
 from coil_fem.coupling import SupportBeams
 
 
@@ -102,6 +103,7 @@ def _make_support_beams(
     stellsym: bool = False,
     fixed_clamp_fns=None,
     fixed_clamp_options=None,
+    attachment_fn=_uniform_clamp_fn,
 ) -> SupportBeams:
     """Build a minimal SupportBeams instance for testing."""
     beam_options = {
@@ -117,7 +119,7 @@ def _make_support_beams(
         beam_options=beam_options,
         n_base=n_base,
         cross_section_fn=_constant_section_fn(),
-        attachment_fn=_uniform_clamp_fn,
+        attachment_fn=attachment_fn,
         fixed_clamp_fns=fixed_clamp_fns,
         fixed_clamp_options=fixed_clamp_options,
     )
@@ -1143,7 +1145,7 @@ def test_beam_labels_shapes_and_values():
 
 
 # ============================================================================
-# Effective length L_eff (surface-exit correction)
+# Effective length L_eff (attachment-centroid stations)
 # ============================================================================
 
 def test_L_eff_unbound_equals_L():
@@ -1157,88 +1159,53 @@ def test_L_eff_unbound_equals_L():
     np.testing.assert_allclose(np.asarray(geom['xi_end']), 1.0)
 
 
-def test_L_eff_rect_radial_beam():
-    """Radial CC beam on coaxial circles: ξ_start = w/(2L), L_eff = L - w."""
-    N = 32
+def _patch_clamp_fn(surface_pts_beam_frame, dofs, sign_x, constants):
+    """Soft ball of radius 0.25 about the endpoint, on the beam-facing half-space."""
+    x, y, z = surface_pts_beam_frame.T
+    s = 1.0 if sign_x else -1.0
+    return (jax.nn.sigmoid(s * x / 0.01)
+            * jax.nn.sigmoid((0.25**2 - x**2 - y**2 - z**2) / 0.01))
+
+
+def test_L_eff_centroid_stations_fd():
+    """Centroid stations sit inside the chord; sum(L_eff) matches FD in phi and curve DOFs."""
+    N, w = 32, 0.15
     curves = [_make_circle(N=N, R=1.0), _make_circle(N=N, R=2.0)]
-    w = 0.2
-    meshes = [
-        FramedCurveMeshRectangle(make_framed_curve(c, 'centroid'), w, w, n_grid_1=2, n_grid_2=2)
-        for c in curves
-    ]
-    # Only the coil-0 → coil-1 group; leave the wrap group empty.
-    n_cc = [1, 0]
-    sb = _make_support_beams(n_base=2, n_beam_cc=n_cc, n_beam_cf=0)
-    sb.bind_coil_meshes(meshes)
-
-    sdofs = _make_support_dofs(2, n_cc, 0)
-    # φ = 0 → γ = (R, 0, 0); centroid-frame p is radial → beam along p.
-    sdofs['phis_start_cc'] = [jnp.array([0.0]), jnp.zeros(0)]
-    sdofs['phis_end_cc'] = [jnp.array([0.0]), jnp.zeros(0)]
-
-    geom = sb.beam_geometry(curves, sdofs)
-    L = float(geom['L'][0])
-    assert np.isclose(L, 1.0, rtol=1e-6)
-    np.testing.assert_allclose(float(geom['xi_start'][0]), w / (2.0 * L), rtol=1e-3)
-    np.testing.assert_allclose(float(geom['xi_end'][0]), 1.0 - w / (2.0 * L), rtol=1e-3)
-    np.testing.assert_allclose(float(geom['L_eff'][0]), L - w, rtol=1e-3)
-
-
-def test_free_segment_xi_grid_endpoints():
-    """Uniform free-span ξ grid starts/ends at geom xi_start / xi_end."""
-    N = 32
-    curves = [_make_circle(N=N, R=1.0), _make_circle(N=N, R=2.0)]
-    w = 0.2
-    meshes = [
-        FramedCurveMeshRectangle(make_framed_curve(c, 'centroid'), w, w, n_grid_1=2, n_grid_2=2)
+    pipes = [
+        ElasticPipeline(
+            FramedCurveMeshRectangle(make_framed_curve(c, 'centroid'), w, w,
+                                     n_grid_1=2, n_grid_2=2),
+            [{'E': 200e9, 'nu': 0.3}], (0.0, 0.0, 0.0), {'solver': 'umfpack'},
+        )
         for c in curves
     ]
     n_cc = [1, 0]
-    sb = _make_support_beams(n_base=2, n_beam_cc=n_cc, n_beam_cf=0)
-    sb.bind_coil_meshes(meshes)
-    sdofs = _make_support_dofs(2, n_cc, 0)
-    sdofs['phis_start_cc'] = [jnp.array([0.0]), jnp.zeros(0)]
-    sdofs['phis_end_cc'] = [jnp.array([0.0]), jnp.zeros(0)]
-
-    geom = sb.beam_geometry(curves, sdofs)
-    n_sub = 8
-    t = jnp.linspace(0.0, 1.0, n_sub + 1)
-    xi = geom['xi_start'][:, None] + t[None, :] * (
-        geom['xi_end'][:, None] - geom['xi_start'][:, None]
-    )
-    np.testing.assert_allclose(xi[:, 0], geom['xi_start'], atol=1e-12)
-    np.testing.assert_allclose(xi[:, -1], geom['xi_end'], atol=1e-12)
-    # Rest samples lie strictly inside the centerline chord for this fixture.
-    assert float(geom['xi_start'][0]) > 0.0
-    assert float(geom['xi_end'][0]) < 1.0
-
-
-def test_L_eff_grad_phis_finite():
-    """sum(L_eff) is differentiable w.r.t. attachment phis (FD match)."""
-    N = 16
-    curves = [_make_circle(N=N, R=1.0), _make_circle(N=N, R=2.0)]
-    w = 0.15
-    meshes = [
-        FramedCurveMeshRectangle(make_framed_curve(c, 'centroid'), w, w, n_grid_1=2, n_grid_2=2)
-        for c in curves
-    ]
-    n_cc = [1, 0]
-    sb = _make_support_beams(n_base=2, n_beam_cc=n_cc, n_beam_cf=0)
-    sb.bind_coil_meshes(meshes)
+    sb = _make_support_beams(n_base=2, n_beam_cc=n_cc, n_beam_cf=0,
+                             attachment_fn=_patch_clamp_fn)
+    sb.bind_coil_meshes(pipes)
     sdofs0 = _make_support_dofs(2, n_cc, 0)
-    sdofs0['phis_start_cc'] = [jnp.array([0.05]), jnp.zeros(0)]
-    sdofs0['phis_end_cc'] = [jnp.array([0.05]), jnp.zeros(0)]
 
-    def loss(phi0):
+    def loss(phi0, dof0):
         sdofs = {
             **sdofs0,
             'phis_start_cc': [jnp.atleast_1d(phi0), jnp.zeros(0)],
             'phis_end_cc': [jnp.atleast_1d(phi0), jnp.zeros(0)],
         }
-        return jnp.sum(sb.beam_geometry(curves, sdofs)['L_eff'])
+        c0 = curves[0]
+        moved = CurveXYZFourierJAX(c0.quadpoints, c0.dofs.at[1].set(dof0), c0.order)
+        return jnp.sum(sb.beam_geometry([moved, curves[1]], sdofs)['L_eff'])
 
-    g = jax.grad(loss)(jnp.array(0.05))
-    assert np.isfinite(float(g))
+    phi0, dof0 = 0.05, float(curves[0].dofs[1])
+    sdofs = {**sdofs0, 'phis_start_cc': [jnp.array([phi0]), jnp.zeros(0)],
+             'phis_end_cc': [jnp.array([phi0]), jnp.zeros(0)]}
+    geom = sb.beam_geometry(curves, sdofs)
+    # Clip inactive: both centroids project strictly inside the chord.
+    assert 0.0 < float(geom['xi_start'][0]) < float(geom['xi_end'][0]) < 1.0
+
+    g_phi, g_dof = jax.grad(loss, argnums=(0, 1))(phi0, dof0)
     eps = 1e-6
-    fd = (loss(0.05 + eps) - loss(0.05 - eps)) / (2 * eps)
-    np.testing.assert_allclose(float(g), float(fd), rtol=1e-3, atol=1e-5)
+    fd_phi = (loss(phi0 + eps, dof0) - loss(phi0 - eps, dof0)) / (2 * eps)
+    fd_dof = (loss(phi0, dof0 + eps) - loss(phi0, dof0 - eps)) / (2 * eps)
+    np.testing.assert_allclose(float(g_phi), float(fd_phi), rtol=1e-4, atol=1e-8)
+    np.testing.assert_allclose(float(g_dof), float(fd_dof), rtol=1e-4, atol=1e-8)
+    assert abs(float(g_dof)) > 1e-6

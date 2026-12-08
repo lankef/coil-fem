@@ -381,9 +381,9 @@ class CoilFEM:
                 )
             )
 
-        # Coil section metadata for SupportBeams surface-exit / L_eff.
+        # Coil pipelines for the SupportBeams attachment-centroid stations / L_eff.
         if hasattr(self.support, 'bind_coil_meshes'):
-            self.support.bind_coil_meshes(self.meshes)
+            self.support.bind_coil_meshes(self.pipelines)
 
         # Monolithic CSR / solver bundle: host-side, once, before any jax.jit.
         self.monolithic_static: MonolithicStatic | None = (
@@ -658,6 +658,10 @@ class CoilFEM:
 
         # Build live CurveXYZFourierJAX objects once (used for weights + drivers).
         curves_jax_list = self.curves_from_dofs(base_curves_dofs)
+        pts_by_coil = [
+            self.meshes[i].mesh_points_from_dofs(base_curves_dofs[i])
+            for i in range(n_base)
+        ]
 
         # When coupled, compute beam geometry once and reuse for *forward*
         # weights + monolithic assemble.  This is a forward-only cache: the
@@ -666,11 +670,14 @@ class CoilFEM:
         # Do not freeze geom in that VJP as a "memory optimization".
         support_geom = None
         if self.support.is_coupled:
+            surface = (
+                [p.surface_quad_points(x) for p, x in zip(self.pipelines, pts_by_coil)],
+                [p.problem.surface_jxw(x) for p, x in zip(self.pipelines, pts_by_coil)],
+            )
             support_geom = self.support.beam_geometry(
-                curves_jax_list, base_support_dofs or {}
+                curves_jax_list, base_support_dofs or {}, surface=surface,
             )
 
-        pts_by_coil     = []
         bf_by_coil      = []
         bself_by_coil   = []
         bext_by_coil    = []
@@ -679,7 +686,7 @@ class CoilFEM:
         jxw_by_coil_fe  = []   # JxW for objective metric reuse
         fe_geom_by_coil = []   # full (sg, jxw, vgj, pqp) for set_params reuse
         for i in range(n_base):
-            pts_i = self.meshes[i].mesh_points_from_dofs(base_curves_dofs[i])
+            pts_i = pts_by_coil[i]
             # Compute FE geometry once per coil; thread across body force,
             # set_params, and the objective metrics loop (review item 2d).
             sg_i, jxw_i, vgj_i, pqp_i = self._jit_fe_geom_fns[i](pts_i)
@@ -693,7 +700,6 @@ class CoilFEM:
                 geom=support_geom,
             )
             k_i = self.support.stiffness(w_g_i, w_a_i)
-            pts_by_coil.append(pts_i)
             bf_by_coil.append(bf_i)
             bself_by_coil.append(bself_i)
             bext_by_coil.append(bext_i)

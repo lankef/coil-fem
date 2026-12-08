@@ -12,8 +12,8 @@ def clamp_sigmoid(d_sq, r, eps_sigmoid):
     return sigmoid((r**2 - d_sq) / (sigmoid_width**2))
 
 
-def cubic_hermite_interp(xi, L, y0, dy0, y1, dy1):
-    """Cubic Hermite interpolation between two endpoints with prescribed slopes.
+def euler_bernoulli_deflection(xi, L, y0, dy0, y1, dy1):
+    """Euler-Bernoulli deflection between two endpoints with prescribed slopes.
 
     Evaluates ``y(xi)`` for ``xi`` in ``[0, 1]`` given endpoint values ``y0``,
     ``y1`` and *physical* slopes ``dy0 = dy/dx|_{x=0}``, ``dy1 = dy/dx|_{x=L}``

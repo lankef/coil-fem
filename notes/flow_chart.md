@@ -118,7 +118,7 @@ of the problem definition. Dropping a cache (1c) only costs time.
 | `phi_quad`, `uv_quad` | `mesh.attach_ref_coords(problem)` (`pipelines.py:61`) | numpy | Used by body force (static per-cell curve parameter). |
 | `_support_I`, `_support_J`, `_tfm_Q`, `_cc_groups`, beam counts | `SupportBeams.__init__` | numpy / tuples | Static beam topology. |
 | CSR ring: `_csr_I/J/W`, seam reduction, `_csr_endcap_mask` | `SupportBeamsCSR.__init__` (131-132) | numpy | Ring mesh + pipeline built in the support. |
-| `_coil_framed_templates`, `_coil_a/_b`, `_coil_is_disk` | `bind_coil_meshes` (`beam_network.py:665`) | numpy / tuple | Needed for surface-exit and `L_eff`. |
+| `_coil_pipelines` | `bind_coil_meshes(self.pipelines)` (`coil_fem.py:386`) | tuple of pipelines | Coil surface for the attachment-centroid stations and `L_eff` when `beam_geometry` gets no `surface`. |
 | `metrics`, `metric_weights` | `CoilFEMObjective.__init__` | Python tuple/list | Baked into the `_jit_vg` closure. |
 
 ### 1c. Caches

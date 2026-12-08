@@ -447,7 +447,9 @@ def build_monolithic_static(
             jxw_list = _surf_jxw(pts)
             curves   = _make_curves(bcd)
             if geom is None:
-                geom = support.beam_geometry(curves, sdofs)
+                geom = support.beam_geometry(
+                    curves, sdofs, surface=(surf_pts, jxw_list),
+                )
             V_blocks, f_blocks = [], []
             for i, pipeline in enumerate(pipelines):
                 p_params = _coil_params(i, pts, bf, k, fe_geom)
@@ -525,7 +527,8 @@ def build_monolithic_static(
                 #
                 # SupportBeams attachment DOFs (phis_*, x_foundation, thetas_*)
                 # enter K_ss / K_cs / K_sc almost entirely through beam_geometry
-                # (endpoints, gamma3, L_eff).  Reusing the forward-cached
+                # (endpoints, gamma3, L_eff; L_eff also depends on the
+                # attachment weights and surface points).  Reusing the forward-cached
                 # geom_arg here freezes that path, so jax.grad /
                 # CoilFEMObjective.dJ miss ∂K/∂φ and Taylor tests / L-BFGS on
                 # beam networks fail badly (analytic |dJh| ≫ FD).
@@ -538,7 +541,9 @@ def build_monolithic_static(
                 # argument; its support-DOF grads flow via g_k through the
                 # producer in _solve_all.
                 # --------------------------------------------------------------
-                geom_in = support.beam_geometry(curves, sdofs_in)
+                geom_in = support.beam_geometry(
+                    curves, sdofs_in, surface=(s_quad_pts, jxw_list_in),
+                )
                 geom_kw = {'geom': geom_in} if geom_in is not None else {}
                 residuals = []
                 for i, pipeline in enumerate(pipelines):
@@ -734,7 +739,11 @@ def solve_monolithic(
         body_force_by_coil,
         stiffness_by_coil,
         fe_geom_by_coil,
-        support_geom,
+        # _bwd returns a zero cotangent for geom (the constraint recomputes it
+        # from bcd / sdofs); stop_gradient keeps its intermediates out of the
+        # outer reverse pass.  Callers still differentiate support_geom
+        # through compute_weights.
+        jax.lax.stop_gradient(support_geom),
     )
 
     sol_list_by_coil = []
