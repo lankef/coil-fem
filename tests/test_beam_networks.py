@@ -1145,7 +1145,7 @@ def test_beam_labels_shapes_and_values():
 
 
 # ============================================================================
-# Effective length L_eff (attachment-centroid stations)
+# Effective length L_eff (centerline footprints)
 # ============================================================================
 
 def test_L_eff_unbound_equals_L():
@@ -1167,8 +1167,8 @@ def _patch_clamp_fn(surface_pts_beam_frame, dofs, sign_x, constants):
             * jax.nn.sigmoid((0.25**2 - x**2 - y**2 - z**2) / 0.01))
 
 
-def test_L_eff_centroid_stations_fd():
-    """Centroid stations sit inside the chord; sum(L_eff) matches FD in phi and curve DOFs."""
+def test_L_eff_centerline_footprints_fd():
+    """Centerline footprints sit inside the chord; sum(L_eff) matches FD in phi and curve DOFs."""
     N, w = 32, 0.15
     curves = [_make_circle(N=N, R=1.0), _make_circle(N=N, R=2.0)]
     pipes = [

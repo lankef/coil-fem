@@ -447,7 +447,7 @@ class SupportBeamsCSR(SupportBeams):
         CR keys (``phis_start_cr``, ``phis_end_cr``,
         ``thetas_orientation_cr``) are ``(n_base, n_beam_cr)`` arrays;
         row ``i`` is coil ``i``.  ``surface`` is as in
-        :meth:`SupportBeams.beam_geometry`; the CR ring-end stations use the
+        :meth:`SupportBeams.beam_geometry`; the CR ring-end centerline footprints use the
         CSR mesh surface.
         """
         phis_start_cc = support_dofs['phis_start_cc']
@@ -584,10 +584,10 @@ class SupportBeamsCSR(SupportBeams):
             'gamma3': jax.vmap(single_dcm)(t_beam, t_coil_start, thetas),
             'csr_points': csr_points,
         }
-        # Ring-side CR stations come from the ring springs appended by
-        # _endpoint_weights_and_r.
+        # Ring-side CR centerline footprints come from the ring springs
+        # appended by _endpoint_weights_and_r.
         geom['xi_start'], geom['xi_end'], geom['L_eff'] = (
-            self._attachment_stations(curves_jax, support_dofs, geom, surface)
+            self._centerline_footprints(curves_jax, support_dofs, geom, surface)
         )
         return geom
 

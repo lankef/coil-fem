@@ -472,8 +472,8 @@ def _patch_clamp(surface_pts_beam_frame, dofs, sign_x, constants):
             * jax.nn.sigmoid((0.2**2 - x**2 - y**2 - z**2) / 0.005))
 
 
-def test_cr_ring_end_station_interior():
-    """CR beam: coil- and ring-side centroid stations lie strictly inside the chord."""
+def test_cr_ring_end_footprint_interior():
+    """CR beam: coil- and ring-side centerline footprints lie strictly inside the chord."""
     sb = _make_csr(nfp=2, n_beam_cr=1, n_phi=16, attachment_fn=_patch_clamp)
     curve = _make_circle(N=32, R=1.2)
     mesh = FramedCurveMeshRectangle(

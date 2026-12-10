@@ -196,7 +196,7 @@ Two kinds of data bundles appear in this codebase; use the correct container for
 
 **Traced bundles** (vary per optimisation step, flow through JAX autodiff):
 - Use plain `dict` or `NamedTuple`.  Both are JAX pytrees.
-- Example: `geom` dict returned by `SupportBeams.beam_geometry(curves_jax, support_dofs, surface=None)` contains endpoint positions, lengths, DCMs, and the free-span stations `xi_start` / `xi_end` / `L_eff` — all traced arrays. Each station is the chord projection of the endpoint's `w_attach · JxW`-weighted surface centroid; the coil surface comes from `surface` (passed by the solve paths) or from the pipelines bound via `bind_coil_meshes(pipelines)`, else `(0, 1, L)`.
+- Example: `geom` dict returned by `SupportBeams.beam_geometry(curves_jax, support_dofs, surface=None)` contains endpoint positions, lengths, DCMs, the beam coordinates of the centerline footprints `xi_start` / `xi_end`, and the free length `L_eff` — all traced arrays. Each centerline footprint is the chord projection of the endpoint's `w_attach · JxW`-weighted surface centroid; the coil surface comes from `surface` (passed by the solve paths) or from the pipelines bound via `bind_coil_meshes(pipelines)`, else `(0, 1, L)`.
 - Example: `support_dofs` passed to solvers and metrics.
 - **Never freeze `beam_geometry` in the monolithic constraint VJP** (nested `merged_solve` `_bwd` inside `build_monolithic_static` in `coupling/drivers.py`). Attachment DOFs (`phis_*`, etc.) enter `K_ss`/`K_cs`/`K_sc` through that geom; freezing it breaks `dJ` / Taylor tests. Forward-only geom sharing in `_solve_all` is fine; for memory use `jax.checkpoint`/remat, not a freeze.
 
@@ -225,6 +225,16 @@ Two kinds of data bundles appear in this codebase; use the correct container for
 ## Support Structure Architecture
 
 The coupling between coil FEM and support structures is split across three layers.
+
+### Beam–coil terminology
+
+Use these terms in code, docstrings, and comments. Never call a point on the beam a "station".
+
+- **footprint** — the intersection of the beam with the coil surface (the `w_attach`-weighted surface patch).
+- **centerline footprint** — the intersection of the beam centerline with the coil exterior.
+- **beam coordinate** `ξ ∈ [0, 1]` — position along the beam chord, `0` at node 1 and `1` at node 2; the point itself is the "point on the beam at `ξ`".
+- `xi_start` / `xi_end` — the beam coordinates of the centerline footprints, computed as the chord projection of the footprint's `w_attach · JxW`-weighted centroid.
+- **free-span ends** — the trimmed span edges used by `BeamCurveDistance`.
 
 ### `Support` base class (`coupling/supports.py`)
 

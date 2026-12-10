@@ -381,7 +381,7 @@ class CoilFEM:
                 )
             )
 
-        # Coil pipelines for the SupportBeams attachment-centroid stations / L_eff.
+        # Coil pipelines for the SupportBeams centerline footprints / L_eff.
         if hasattr(self.support, 'bind_coil_meshes'):
             self.support.bind_coil_meshes(self.pipelines)
 

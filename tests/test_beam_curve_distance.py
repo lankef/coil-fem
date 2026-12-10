@@ -335,7 +335,7 @@ def test_dJ_taylor_test(cls):
 # ============================================================================
 
 def _synthetic_geom(xi_start, xi_end, L=1.0):
-    """One beam along +x of length ``L`` with the given surface-exit stations."""
+    """One beam along +x of length ``L`` with the given centerline footprints."""
     return {
         'x_start': jnp.array([[0.0, 0.0, 0.0]]),
         'x_end': jnp.array([[L, 0.0, 0.0]]),
@@ -345,7 +345,7 @@ def _synthetic_geom(xi_start, xi_end, L=1.0):
     }
 
 
-def _span_stations(Jb, geom):
+def _span_ends(Jb, geom):
     x_a, x_b, _ = Jb._effective_segments(geom)
     L = float(geom['L'][0])
     return float(x_a[0, 0]) / L, float(x_b[0, 0]) / L
@@ -358,8 +358,8 @@ def test_effective_endpoint_measures_from_surface_exits():
     Je = BeamCurveDistance(
         cs, dead_length=0.05, minimum_distance=0.1, effective_endpoint=True,
     )
-    np.testing.assert_allclose(_span_stations(Jc, geom), (0.1, 0.8), atol=1e-12)
-    np.testing.assert_allclose(_span_stations(Je, geom), (0.15, 0.75), atol=1e-12)
+    np.testing.assert_allclose(_span_ends(Jc, geom), (0.1, 0.8), atol=1e-12)
+    np.testing.assert_allclose(_span_ends(Je, geom), (0.15, 0.75), atol=1e-12)
 
 
 def test_effective_endpoint_caps_oversized_dead_length():
@@ -368,7 +368,7 @@ def test_effective_endpoint_caps_oversized_dead_length():
     Je = BeamCurveDistance(
         cs, dead_length=10.0, minimum_distance=0.1, effective_endpoint=True,
     )
-    a, b = _span_stations(Je, _synthetic_geom(0.1, 0.8))
+    a, b = _span_ends(Je, _synthetic_geom(0.1, 0.8))
     np.testing.assert_allclose(0.5 * (a + b), 0.45, atol=1e-12)
     np.testing.assert_allclose(b - a, 2e-3, atol=1e-9)
 
@@ -379,7 +379,7 @@ def test_effective_endpoint_overlapping_exits_keep_sliver(xi_start, xi_end):
     Je = BeamCurveDistance(
         cs, dead_length=0.05, minimum_distance=0.1, effective_endpoint=True,
     )
-    a, b = _span_stations(Je, _synthetic_geom(xi_start, xi_end))
+    a, b = _span_ends(Je, _synthetic_geom(xi_start, xi_end))
     np.testing.assert_allclose(0.5 * (a + b), 0.5, atol=1e-12)
     np.testing.assert_allclose(b - a, 1e-3, atol=1e-9)
 

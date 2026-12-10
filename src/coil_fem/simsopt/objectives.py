@@ -547,7 +547,7 @@ def _segment_point_dists(x_start, x_end, pts):
     """
     d_vec = x_end - x_start                                     # (N, 3)
     w = pts[None, :, :] - x_start[:, None, :]                   # (N, M, 3)
-    # Chord station of the closest point, clamped to the segment.
+    # Beam coordinate of the closest point, clamped to the segment.
     t = jnp.clip(
         jnp.sum(w * d_vec[:, None, :], axis=2)
         / (jnp.sum(d_vec * d_vec, axis=1)[:, None] + 1e-300),
@@ -898,7 +898,7 @@ class BeamCurveDistance(Optimizable):
     where :math:`d_b^\mathrm{start}` (:math:`d_b^\mathrm{end}`) is the
     Euclidean distance from a point on the start (end) coil to the free-span
     segment :math:`S_b` of beam :math:`b`.  Coil–foundation (CF) beams omit
-    the end integral.  The free span is the chord station interval
+    the end integral.  The free span is the beam-coordinate interval
 
     .. math::
         \xi_\mathrm{start}^\mathrm{eff}
@@ -908,7 +908,7 @@ class BeamCurveDistance(Optimizable):
             = \min(\xi_\mathrm{end},\, 1 - \ell_\mathrm{dead}/L),
 
     with :math:`\ell_\mathrm{dead}` the ``dead_length`` argument and
-    :math:`S_b` the segment between those stations.  Per-end trim is
+    :math:`S_b` the segment between those free-span ends.  Per-end trim is
     capped at just under :math:`L/2` so the free span cannot invert; a
     collapsed beam still contributes a mid-chord sliver rather than zero.
 
@@ -938,7 +938,7 @@ class BeamCurveDistance(Optimizable):
     minimum_distance : float
         Desired minimum beam-to-coil clearance [m].
     effective_endpoint : bool
-        If True, measure ``dead_length`` from the surface-exit stations
+        If True, measure ``dead_length`` from the centerline footprints
         ``xi_start`` / ``xi_end``; if False (default), from the centreline
         chord endpoints.  The two agree when coil meshes are unbound, and
         for the foundation end of CF beams (``xi_end = 1``).
@@ -1822,6 +1822,234 @@ class BeamCurveAngle(Optimizable):
         if not np.isfinite(smallest):
             return 0.5 * math.pi
         return smallest
+
+
+class BeamCurveAngleEffective(Optimizable):
+    r"""Penalise long beam segments absorbed by the coil body at each endpoint.
+
+    For each coil-side beam endpoint with centerline attachment
+    :math:`\mathbf{r}_\mathrm{end}` and centerline footprint
+    :math:`\mathbf{r}_\mathrm{weld}` on the coil exterior,
+
+    .. math::
+        g_\mathrm{bca} = \sum_{\text{endpoints}}
+            \max\Bigl(s_\min
+                - \frac{\sqrt{w_1^2 + w_2^2}}
+                       {|\mathbf{r}_\mathrm{weld} - \mathbf{r}_\mathrm{end}|},
+                \, 0\Bigr)^2,
+
+    where :math:`w_1, w_2` are the coil cross-section widths.  Grazing
+    beam–coil intersections absorb a long beam segment and produce large
+    footprints, so a short absorbed length roughly forces beams to meet the
+    coil closer to perpendicular.
+
+    In the beam coordinate :math:`\xi` (``0`` at node 1, ``1`` at node 2) of
+    a beam with chord length :math:`L`, the absorbed lengths are
+    :math:`L\,\xi_\mathrm{start}` and :math:`L\,(1 - \xi_\mathrm{end})`, so
+    the ratios become
+
+    .. math::
+        s_\mathrm{start} = \frac{D / L}{\xi_\mathrm{start}}, \qquad
+        s_\mathrm{end} = \frac{D / L}{1 - \xi_\mathrm{end}}, \qquad
+        D = \sqrt{w_1^2 + w_2^2}.
+
+    Coil–coil (CC) beams contribute start and end terms; coil–foundation
+    (CF) beams contribute only the start term.  ``mode`` selects which
+    families enter the sum: ``'cc'``, ``'cf'``, or ``'all'``.
+
+    Parameters
+    ----------
+    coil_support_beams : CoilSupportBeams
+        Provides the base curves, the beam DOFs, and the underlying
+        :class:`~coil_fem.coupling.SupportBeams` model.  Its coil meshes must
+        be bound (done by :class:`~coil_fem.CoilFEM`) before :meth:`J` is
+        evaluated.
+    coil_widths : tuple[float, float]
+        Coil cross-section widths :math:`(w_1, w_2)` [m].
+    minimum_sine : float
+        Target :math:`s_\min`, with ``0 < minimum_sine <= 1``
+        (default :math:`\cos(\pi/6)`).
+    mode : {'cc', 'cf', 'all'}
+        Which attachment families contribute to ``J`` and
+        :meth:`smallest_effective_sine`.
+
+    Notes
+    -----
+    This objective does not take the central support ring into account:
+    coil-to-CSR (CR) beams of :class:`~coil_fem.coupling.SupportBeamsCSR`
+    are excluded.  Only the base (master) beams held in
+    ``SupportBeams.beam_geometry`` are summed; stellarator-mirrored partners
+    and field-period rotations are not replicated.
+
+    Examples
+    --------
+    >>> Jeff = BeamCurveAngleEffective(coil_support, coil_widths=(0.2, 0.1))
+    >>> Jeff.smallest_effective_sine()  # doctest: +SKIP
+    0.93...
+    """
+
+    _VALID_MODES = ('cc', 'cf', 'all')
+
+    def __init__(
+        self,
+        coil_support_beams,
+        coil_widths: tuple[float, float],
+        minimum_sine: float = math.cos(math.pi / 6),
+        mode: str = 'all',
+    ):
+        if not _HAS_SIMSOPT:
+            raise ImportError("simsopt is required for BeamCurveAngleEffective.")
+
+        w1, w2 = (float(w) for w in coil_widths)
+        if w1 <= 0.0 or w2 <= 0.0:
+            raise ValueError(f"coil_widths must be > 0; got {coil_widths}.")
+        minimum_sine = float(minimum_sine)
+        if not (0.0 < minimum_sine <= 1.0):
+            raise ValueError(
+                f"minimum_sine must satisfy 0 < minimum_sine <= 1; got {minimum_sine}."
+            )
+        if mode not in self._VALID_MODES:
+            raise ValueError(
+                f"mode must be one of {self._VALID_MODES}; got {mode!r}."
+            )
+
+        self._coil_support = coil_support_beams
+        self._support = coil_support_beams.support
+        self.coil_widths = (w1, w2)
+        self.minimum_sine = minimum_sine
+        self.mode = mode
+        self._diag = math.hypot(w1, w2)
+
+        _, beam_type = self._support.beam_labels()
+        self._is_cc = jnp.asarray(np.asarray(beam_type == 0))
+        self._is_cf = jnp.asarray(np.asarray(beam_type == 1))
+        self._use_cc = mode in ('cc', 'all')
+        self._use_cf = mode in ('cf', 'all')
+
+        self._base_curves_jax = [
+            CurveXYZFourierJAX.from_simsopt(c)
+            for c in coil_support_beams.base_curves
+        ]
+
+        self._jit_vg = jax.jit(value_and_grad(self._J_pure, argnums=(0, 1)))
+
+        self._needs_update: bool = True
+        self._J_cache: float | None = None
+        self._grad_curves: list | None = None
+        self._grad_support: dict | None = None
+
+        Optimizable.__init__(self, depends_on=[coil_support_beams])
+
+    def recompute_bell(self, child=None, parent=None):
+        """Invalidate cached J / dJ when any ancestor DOFs change."""
+        self._needs_update = True
+
+    def _read_dofs(self):
+        """Read coil / support DOFs live from the simsopt graph."""
+        base_curves_dofs = [
+            jnp.asarray(c.get_dofs())
+            for c in self._coil_support.base_curves
+        ]
+        return base_curves_dofs, self._coil_support.support_dofs
+
+    def _geom(self, cdofs, sdofs):
+        """Traced ``beam_geometry`` for the given DOFs."""
+        curves_jax = [
+            CurveXYZFourierJAX(ref.quadpoints, d, ref.order)
+            for ref, d in zip(self._base_curves_jax, cdofs)
+        ]
+        return self._support.beam_geometry(curves_jax, sdofs)
+
+    def _sines(self, geom):
+        """Guarded ratios ``D / max(D, absorbed length)`` at node 1 and node 2."""
+        D = self._diag
+        ell_s = geom['L'] * geom['xi_start']
+        ell_e = geom['L'] * (1.0 - geom['xi_end'])
+        return D / jnp.maximum(D, ell_s), D / jnp.maximum(D, ell_e)
+
+    def _J_from_geom(self, geom):
+        """Absorbed-length hinge penalty from a ``beam_geometry`` dict."""
+        s_s, s_e = self._sines(geom)
+
+        def hinge(s, mask):
+            h = jnp.maximum(self.minimum_sine - s, 0.0) ** 2
+            return jnp.sum(jnp.where(mask, h, 0.0))
+
+        J = jnp.array(0.0)
+        if self._use_cc:
+            J = J + hinge(s_s, self._is_cc) + hinge(s_e, self._is_cc)
+        if self._use_cf:
+            J = J + hinge(s_s, self._is_cf)
+        return J
+
+    def _J_pure(self, cdofs, sdofs):
+        """Absorbed-length hinge penalty (traced scalar)."""
+        return self._J_from_geom(self._geom(cdofs, sdofs))
+
+    def _check_meshes_bound(self):
+        """Raise if the coil meshes needed for the centerline footprints are unbound."""
+        if getattr(self._support, '_coil_pipelines', None) is None:
+            raise RuntimeError(
+                "BeamCurveAngleEffective needs the coil meshes bound to the "
+                "support (construct CoilFEM / CoilFEMObjective first); "
+                "otherwise every absorbed length is zero."
+            )
+
+    def _compute(self):
+        """Evaluate J and its gradients from the single ``value_and_grad``."""
+        if not self._needs_update:
+            return
+        self._check_meshes_bound()
+        cdofs, sdofs = self._read_dofs()
+        J_val, (grad_cdofs, grad_sdofs) = self._jit_vg(cdofs, sdofs)
+        self._J_cache = float(J_val)
+        self._grad_curves = [np.asarray(g) for g in grad_cdofs]
+        self._grad_support = grad_sdofs
+        self._needs_update = False
+
+    def J(self):
+        """Absorbed-length hinge penalty (scalar)."""
+        self._compute()
+        return self._J_cache
+
+    @derivative_dec
+    def dJ(self):
+        """Gradient of J w.r.t. the coil and support DOFs.
+
+        Returns a :class:`~simsopt._core.derivative.Derivative` object.
+        ``@derivative_dec`` contracts it into a flat numpy array aligned with
+        ``self.x`` before returning to the caller.
+        """
+        self._compute()
+
+        d = Derivative({})
+        for curve, g in zip(self._coil_support.base_curves, self._grad_curves):
+            d = d + Derivative({curve: g})
+        return d + Derivative({
+            self._coil_support:
+                self._coil_support.flatten_grad(self._grad_support)
+        })
+
+    return_fn_map = {'J': J, 'dJ': dJ}
+
+    def smallest_effective_sine(self):
+        """Smallest ``D / max(D, absorbed length)`` among endpoints selected by ``mode``.
+
+        Returns
+        -------
+        float
+            In ``(0, 1]``.  Returns ``1.0`` if no endpoints contribute.
+        """
+        self._check_meshes_bound()
+        s_s, s_e = self._sines(self._geom(*self._read_dofs()))
+        vals = []
+        if self._use_cc:
+            vals += [jnp.where(self._is_cc, s_s, 1.0), jnp.where(self._is_cc, s_e, 1.0)]
+        if self._use_cf:
+            vals.append(jnp.where(self._is_cf, s_s, 1.0))
+        if not vals:
+            return 1.0
+        return float(jnp.min(jnp.concatenate(vals), initial=1.0))
 
 
 # ============================================================================

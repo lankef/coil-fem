@@ -398,7 +398,7 @@ class SupportBeams(Support):
         # Pre-build the static COO index arrays (I and J are loop-invariant).
         self._support_I, self._support_J = self._build_static_ij()
 
-        # Coil pipelines for the attachment-centroid stations / L_eff
+        # Coil pipelines for the centerline footprints / L_eff
         # (set by bind_coil_meshes).
         self._coil_pipelines = None
 
@@ -651,7 +651,7 @@ class SupportBeams(Support):
         return pts @ Q.T            # row-vector form of Q @ p
 
     def bind_coil_meshes(self, pipelines: list) -> None:
-        """Bind the coil FE pipelines used for the beam free-span stations.
+        """Bind the coil FE pipelines used for the beam centerline footprints.
 
         :meth:`beam_geometry` uses the bound pipelines to evaluate each coil's
         surface quadrature points and ``JxW`` when no ``surface`` is passed,
@@ -676,16 +676,16 @@ class SupportBeams(Support):
         cls = type(self)
         self.beam_geometry = jax.jit(cls.beam_geometry.__get__(self, cls))
 
-    def _attachment_stations(
+    def _centerline_footprints(
         self,
         curves_jax: list,
         support_dofs: dict,
         geom: dict,
         surface: tuple | None,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Attachment-centroid ``xi_start``, ``xi_end``, ``L_eff`` for every beam.
+        """Centerline-footprint ``xi_start``, ``xi_end``, ``L_eff`` for every beam.
 
-        Each endpoint's station is the chord projection of its
+        Each endpoint's centerline footprint is the chord projection of its
         ``w_attach · JxW``-weighted surface centroid.  ``geom`` needs the chord
         and ``gamma3`` (plus ``csr_points`` for :class:`SupportBeamsCSR`).
         Returns ``(0, 1, L)`` when no ``surface`` is given and no pipelines
@@ -1023,13 +1023,13 @@ class SupportBeams(Support):
         """Compute all per-beam geometry arrays in one traced call.
 
         Builds rest chords (endpoints, lengths, tangents), per-beam
-        direction-cosine matrices ``gamma3``, and the free-span stations
-        ``xi_start`` / ``xi_end`` with the effective stiffness length
-        ``L_eff``.  Callers should compute this once and pass the result to
-        :meth:`compute_weights`, :meth:`support_values`, and
-        :meth:`coupling_values` as ``geom``.
+        direction-cosine matrices ``gamma3``, and the beam coordinates
+        ``xi_start`` / ``xi_end`` of the centerline footprints with the
+        effective stiffness length ``L_eff``.  Callers should compute this
+        once and pass the result to :meth:`compute_weights`,
+        :meth:`support_values`, and :meth:`coupling_values` as ``geom``.
 
-        Each station is the chord projection of the endpoint's
+        Each centerline footprint is the chord projection of the endpoint's
         ``w_attach · JxW``-weighted surface centroid, so it follows
         :attr:`attachment_fn`.  It needs coil surface data: ``surface`` when
         given, else the pipelines bound via :meth:`bind_coil_meshes`; with
@@ -1059,10 +1059,10 @@ class SupportBeams(Support):
         * ``'t_coil_end'``  : (N_beams, 3) — coil tangent at node-2 for CC;
           zeros for CF.
         * ``'gamma3'``      : (N_beams, 3, 3) — DCMs (columns: local x/y/z).
-        * ``'xi_start'``    : (N_beams,) — chord station of the node-1
-          attachment centroid.
-        * ``'xi_end'``      : (N_beams,) — chord station of the node-2
-          attachment centroid (``1`` for the CF foundation end).
+        * ``'xi_start'``    : (N_beams,) — beam coordinate of the node-1
+          centerline footprint.
+        * ``'xi_end'``      : (N_beams,) — beam coordinate of the node-2
+          centerline footprint (``1`` for the CF foundation end).
         * ``'L_eff'``       : (N_beams,) — free length for beam stiffness
           (``L`` when no surface data is available).
 
@@ -1070,7 +1070,7 @@ class SupportBeams(Support):
         -----
         A ball-shaped attachment such as
         :func:`~coil_fem.presets.cross_section_fns.wrap_attachment` puts the
-        centroid near the centreline, so its stations are close to ``0`` /
+        centroid near the centreline, so its beam coordinates are close to ``0`` /
         ``1``.
         """
         phis_start_cc = support_dofs['phis_start_cc']
@@ -1219,7 +1219,7 @@ class SupportBeams(Support):
             'gamma3':       jax.vmap(single_dcm)(t_beam, t_coil_start, thetas),
         }
         geom['xi_start'], geom['xi_end'], geom['L_eff'] = (
-            self._attachment_stations(curves_jax, support_dofs, geom, surface)
+            self._centerline_footprints(curves_jax, support_dofs, geom, surface)
         )
         return geom
 
